@@ -103,11 +103,19 @@ function sanitizeAvail(v: any, prev: any) {
     if (wd < 0 || !Number.isFinite(f) || !Number.isFinite(t) || t <= f) return null;
     return { id: cleanText(b.id, 40) || crypto.randomUUID(), wd, from: minStr(f), to: minStr(t), note: cleanText(b.note, 80) };
   }).filter(Boolean);
-  return { hours, blocks, weekly };
+  // hours for specific dates (override the weekly hours for that date), and whether only those dates are open
+  const dates: any = {};
+  const today = new Date().toISOString().slice(0, 10), last = new Date(Date.now() + 400 * 86400_000).toISOString().slice(0, 10);
+  for (const [d, x] of Object.entries(v?.dates && typeof v.dates === "object" ? v.dates : {}).slice(0, 500) as [string, any][]) {
+    if (!isDate(d) || d < addDays(today, -7) || d > last) continue;
+    let f = hm(x?.from), t = hm(x?.to); if (!Number.isFinite(f)) f = 540; if (!Number.isFinite(t)) t = 1140;
+    dates[d] = { on: !!x?.on && t > f, from: minStr(f), to: minStr(Math.max(t, f)) };
+  }
+  return { hours, blocks, weekly, dates, dates_only: !!v?.dates_only };
 }
 const STAFF_IDS = /^[a-z0-9]{2,20}$/;
 function sanitizeSettings(v: any, prev: any, staffIds: string[] = ["rinat"]) {
-  const { hours, blocks, weekly } = sanitizeAvail(v, prev);
+  const { hours, blocks, weekly, dates, dates_only } = sanitizeAvail(v, prev);
   const seen = new Set<string>();
   const services = (Array.isArray(v?.services) ? v.services : []).slice(0, 40).map((s: any) => {
     const name = cleanText(s?.name, 60); if (!name) return null;
@@ -146,7 +154,7 @@ function sanitizeSettings(v: any, prev: any, staffIds: string[] = ["rinat"]) {
     remind_morning: v?.remind_morning !== false,
     morning_hour: clampInt(v?.morning_hour, 5, 12, 8),
     max_per_phone: clampInt(v?.max_per_phone, 1, 10, 3),
-    hours, blocks, weekly, services,
+    hours, blocks, weekly, dates, dates_only, services,
   };
 }
 
@@ -192,10 +200,10 @@ async function isAdmin(req: Request, adminHash: string | null, ipHash: string) {
   return await isKarin(req);
 }
 
-type Person = { id: string; name: string; hours: any; blocks: any[]; weekly: any[]; push?: any[] };
+type Person = { id: string; name: string; hours: any; blocks: any[]; weekly: any[]; dates?: any; dates_only?: boolean; push?: any[] };
 async function loadPeople(S: any): Promise<Person[]> {
   const { data } = await db.from("glow_staff").select("id,name,value,active").eq("active", true).order("id");
-  return [{ id: "rinat", name: "רינת", hours: S.hours, blocks: S.blocks || [], weekly: S.weekly || [] },
+  return [{ id: "rinat", name: "רינת", hours: S.hours, blocks: S.blocks || [], weekly: S.weekly || [], dates: S.dates || {}, dates_only: !!S.dates_only },
     ...(data || []).map((r: any) => ({ id: r.id, name: r.name, ...sanitizeAvail(r.value || {}, {}) }))];
 }
 async function staffFrom(req: Request, ipHash: string) {
@@ -285,7 +293,7 @@ async function availabilityOne(S: any, P: Person, svc: Svc, first: string, nDays
   const days: { date: string; times: string[] }[] = [];
   for (let i = 0; i < nDays; i++) {
     const date = addDays(first, i); if (date < today) continue;
-    const wd = weekday(date); const h = P.hours?.[wd];
+    const wd = weekday(date); const h = P.dates?.[date] || (P.dates_only ? null : P.hours?.[wd]);
     const times: string[] = [];
     if (h?.on) {
       const open = hm(h.from), close = hm(h.to);
@@ -605,7 +613,7 @@ Deno.serve(async (req) => {
         let vapid = ""; try { vapid = await pushInit(); } catch (_) { /* no push */ }
         // she sees everyone's appointments in the shared calendar; client phone numbers only on her own
         return json({ me: { id: me.id, name: me.name, value: sanitizeAvail(me.value || {}, {}) }, calendar, vapid, push_count: Array.isArray(me.push) ? me.push.length : 0, business: S.business,
-          staff: people.map((p) => ({ id: p.id, name: p.name, hours: p.hours })), services: (S.services || []).filter((x: Svc) => (x.staff || ["rinat"]).includes(me.id)).map((x: Svc) => x.name),
+          staff: people.map((p) => ({ id: p.id, name: p.name, hours: p.hours, dates: p.dates || {}, dates_only: !!p.dates_only })), services: (S.services || []).filter((x: Svc) => (x.staff || ["rinat"]).includes(me.id)).map((x: Svc) => x.name),
           bookings: (rows || []).map((b: any) => ({ ...b, phone: b.staff === me.id ? b.phone : "" })) });
       }
       if (mode === "staff_save") {
