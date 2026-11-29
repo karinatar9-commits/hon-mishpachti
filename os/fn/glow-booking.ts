@@ -704,6 +704,16 @@ Deno.serve(async (req) => {
       for (const x of staff) if (x.calendar) gbusy[x.id] = (await calBusyList(S, x.id)).busy;
       return json({ value: S, staff, gbusy, calendar, share_with: kg?.email || "", vapid, admin_push_count: Array.isArray(ap?.admin_push) ? ap!.admin_push.length : 0, page: PAGE, bookings: (upcoming || []).map((b: any) => ({ ...b, when: whenText(Date.parse(b.starts_at)) })) });
     }
+    if (mode === "admin_cal_check") {
+      // diagnostics for "my calendar event doesn't block": every event of one date in that person's calendar, with
+      // whether it counts as busy (no titles)
+      const who = String(body.who || "rinat"), date = String(body.date || "");
+      if (!STAFF_IDS.test(who) || !isDate(date)) return json({ error: "bad" }, 400);
+      const src = await calSource(who); if (!src) return json({ connected: false });
+      const q = new URLSearchParams({ singleEvents: "true", orderBy: "startTime", timeMin: new Date(toUtc(date, 0)).toISOString(), timeMax: new Date(toUtc(addDays(date, 1), 0)).toISOString(), maxResults: "100", fields: "accessRole,summary,timeZone,items(status,transparency,start,end,eventType)" });
+      const c: any = await gcal(S.calendar_id, `events?${q}`, {}, who);
+      return json({ connected: true, own: src.own, calendar: c.summary || "", tz: c.timeZone, role: c.accessRole, events: (c.items || []).map((e: any) => ({ start: e.start, end: e.end, status: e.status, busy: e.transparency !== "transparent", type: e.eventType })) });
+    }
     if (mode === "admin_staff_save") {
       const id = String(body.id || ""); if (!STAFF_IDS.test(id) || id === "rinat") return json({ error: "bad" }, 400);
       const { data: cur } = await db.from("glow_staff").select("value").eq("id", id).maybeSingle(); if (!cur) return json({ error: "not_found" }, 404);
