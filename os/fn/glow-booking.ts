@@ -229,6 +229,8 @@ async function accessToken(slot = "google"): Promise<string> {
 }
 // Rinat: her own connection wins, otherwise Karin's connection to the calendar Rinat shared.
 // An employee: only her own connection; without it she has no calendar (her hours and bookings still count).
+// colour of new booking events in each person's Google calendar (Google colour ids: 10 = Basil / ריחן)
+const EVENT_COLOR: Record<string, string> = { linoy: "10" };
 const slotOf = (who: string) => who === "rinat" ? "google_glowcal" : "google_glowcal_" + who;
 async function calSource(who = "rinat"): Promise<{ slot: string; own: boolean } | null> {
   const g: any = await vget(slotOf(who));
@@ -502,7 +504,7 @@ Deno.serve(async (req) => {
             summary: `${name} ${phone} - ${svc.name}`,
             description: `נקבע דרך זימון התורים אונליין.\nלקוחה: ${name}\nטלפון: ${phone}\nטיפול: ${svc.name} (${svc.min} דק׳)${multi ? `\nאצל: ${P.name}` : ""}${depText}`,
             start: { dateTime: new Date(s).toISOString(), timeZone: TZ }, end: { dateTime: new Date(e).toISOString(), timeZone: TZ },
-            extendedProperties: { private: { glow_booking: row.id } }, reminders: { useDefault: true } }) }, staffId);
+            extendedProperties: { private: { glow_booking: row.id } }, reminders: { useDefault: true }, ...(EVENT_COLOR[staffId] ? { colorId: EVENT_COLOR[staffId] } : {}) }) }, staffId);
           gcal_event_id = ev.id; notify.calendar = true;
         }
       } catch (err) {
