@@ -636,7 +636,7 @@ Deno.serve(async (req) => {
       const slot = slotOf(me.id);
       if (mode === "staff_get") {
         const g: any = await vget(slot); let calendar: any = { ok: false, connected: !!(g?.refresh_token && !g?.broken) };
-        if (calendar.connected) { try { await calendarBusy("", Date.now(), Date.now() + 86400_000, me.id); calendar = { ok: true, connected: true, email: g.email || "" }; } catch (e) { calendar = { ok: false, connected: true, email: g.email || "", reason: String((e as Error).message || e).slice(0, 120) }; } }
+        if (calendar.connected) { try { await calendarBusy("", Date.now(), Date.now() + 86400_000, me.id); calendar = { ok: true, connected: true, email: g.email || "", all: String(g.scope || "").includes("calendarlist") }; } catch (e) { calendar = { ok: false, connected: true, email: g.email || "", reason: String((e as Error).message || e).slice(0, 120) }; } }
         const people = await loadPeople(S);
         const { data: rows } = await db.from("glow_bookings").select("id,service_name,duration_min,starts_at,ends_at,name,phone,status,staff,attend_confirmed_at").eq("status", "confirmed").gte("starts_at", new Date(Date.now() - 14 * 86400_000).toISOString()).order("starts_at").limit(500);
         let vapid = ""; try { vapid = await pushInit(); } catch (_) { /* no push */ }
@@ -708,7 +708,7 @@ Deno.serve(async (req) => {
     if (mode === "admin_get" || mode === "admin_test") {
       let calendar: any = { ok: false };
       const src = (await calSource())!; const gv: any = src.own ? await vget("google_glowcal") : null;
-      try { const c = await calendarBusy(S.calendar_id, Date.now(), Date.now() + 86400_000); calendar = { ok: true, write: ["owner", "writer"].includes(c.role), role: c.role, own: src.own, email: gv?.email || "" }; }
+      try { const c = await calendarBusy(S.calendar_id, Date.now(), Date.now() + 86400_000); calendar = { ok: true, write: ["owner", "writer"].includes(c.role), role: c.role, own: src.own, email: gv?.email || "", all: String(gv?.scope || "").includes("calendarlist") }; }
       catch (e) { const st = (e as any).status; calendar = { ok: false, reason: st === 404 ? "not_shared" : String((e as Error).message || e).slice(0, 120) }; }
       const { data: upcoming } = await db.from("glow_bookings").select("id,service_name,duration_min,starts_at,ends_at,name,phone,status,cancelled_by,created_at,deposit,attend_confirmed_at,reminders,cancel_token,staff").gte("starts_at", new Date(Date.now() - 14 * 86400_000).toISOString()).order("starts_at").limit(500);
       const { data: srows } = await db.from("glow_staff").select("id,name,active,value,token_hash,push").order("id");
