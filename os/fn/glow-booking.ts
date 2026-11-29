@@ -267,6 +267,18 @@ async function calendarBusy(calId: string, t0: number, t1: number, who = "rinat"
   throw new Error("calendar_too_large");
 }
 
+// busy times in a person's own Google calendar for the coming weeks — times only, never titles. Events this system
+// wrote for its own bookings are left out (those are shown as bookings).
+async function calBusyList(S: any, who: string, days = 45) {
+  if (!(await calSource(who))) return { ok: false, connected: false, busy: [] as { s: string; e: string }[] };
+  try {
+    const t0 = Date.now() - 86400_000, c = await calendarBusy(S.calendar_id, t0, t0 + days * 86400_000, who);
+    const { data: own } = await db.from("glow_bookings").select("gcal_event_id").eq("staff", who).not("gcal_event_id", "is", null).gte("ends_at", new Date(t0).toISOString());
+    const mine = new Set((own || []).map((r: any) => r.gcal_event_id));
+    return { ok: true, connected: true, busy: c.busy.filter((b) => !mine.has(b.id)).map((b) => ({ s: new Date(b.s).toISOString(), e: new Date(b.e).toISOString() })) };
+  } catch (_) { return { ok: false, connected: true, busy: [] }; }
+}
+
 // ---------- availability ----------
 // free start times for one person: her hours − her blocks − her calendar − her bookings
 async function availabilityOne(S: any, P: Person, svc: Svc, first: string, nDays: number) {
@@ -612,7 +624,8 @@ Deno.serve(async (req) => {
         const { data: rows } = await db.from("glow_bookings").select("id,service_name,duration_min,starts_at,ends_at,name,phone,status,staff,attend_confirmed_at").eq("status", "confirmed").gte("starts_at", new Date(Date.now() - 14 * 86400_000).toISOString()).order("starts_at").limit(500);
         let vapid = ""; try { vapid = await pushInit(); } catch (_) { /* no push */ }
         // she sees everyone's appointments in the shared calendar; client phone numbers only on her own
-        return json({ me: { id: me.id, name: me.name, value: sanitizeAvail(me.value || {}, {}) }, calendar, vapid, push_count: Array.isArray(me.push) ? me.push.length : 0, business: S.business,
+        const gb = await calBusyList(S, me.id);
+        return json({ me: { id: me.id, name: me.name, value: sanitizeAvail(me.value || {}, {}) }, calendar, vapid, gbusy: { [me.id]: gb.busy }, push_count: Array.isArray(me.push) ? me.push.length : 0, business: S.business,
           staff: people.map((p) => ({ id: p.id, name: p.name, hours: p.hours, dates: p.dates || {}, dates_only: !!p.dates_only, weekly: p.weekly || [], blocks: (p.blocks || []).map((b: any) => ({ ...b, note: p.id === me.id ? b.note : "" })) })), services: (S.services || []).filter((x: Svc) => (x.staff || ["rinat"]).includes(me.id)).map((x: Svc) => x.name),
           bookings: (rows || []).map((b: any) => ({ ...b, phone: b.staff === me.id ? b.phone : "" })) });
       }
@@ -687,7 +700,9 @@ Deno.serve(async (req) => {
       const kg: any = await vget("google");
       let vapid = ""; try { vapid = await pushInit(); } catch (_) { /* no push */ }
       const { data: ap } = await db.from("glow_book_settings").select("admin_push").eq("id", "main").maybeSingle();
-      return json({ value: S, staff, calendar, share_with: kg?.email || "", vapid, admin_push_count: Array.isArray(ap?.admin_push) ? ap!.admin_push.length : 0, page: PAGE, bookings: (upcoming || []).map((b: any) => ({ ...b, when: whenText(Date.parse(b.starts_at)) })) });
+      const gbusy: Record<string, any[]> = { rinat: (await calBusyList(S, "rinat")).busy };
+      for (const x of staff) if (x.calendar) gbusy[x.id] = (await calBusyList(S, x.id)).busy;
+      return json({ value: S, staff, gbusy, calendar, share_with: kg?.email || "", vapid, admin_push_count: Array.isArray(ap?.admin_push) ? ap!.admin_push.length : 0, page: PAGE, bookings: (upcoming || []).map((b: any) => ({ ...b, when: whenText(Date.parse(b.starts_at)) })) });
     }
     if (mode === "admin_staff_save") {
       const id = String(body.id || ""); if (!STAFF_IDS.test(id) || id === "rinat") return json({ error: "bad" }, 400);
