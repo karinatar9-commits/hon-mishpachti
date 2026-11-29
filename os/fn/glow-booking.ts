@@ -5,6 +5,7 @@
 //   POST {mode:'slots', service}              → free start times per day for that treatment
 //   POST {mode:'book', service, start, name, phone} → books, writes the event to Rinat's calendar, notifies her
 //   POST {mode:'booking', token}              → one booking's details (for the cancel page)
+//   POST {mode:'find', phone, name}          → her upcoming appointments (phone + name must match), to manage without the link
 //   POST {mode:'cancel', token}               → the client cancels her own appointment (only up to cancel_hours before)
 //   POST {mode:'confirm', token}              → the client confirms she is coming (link in the 24h reminder)
 // Scheduled (pg_cron, header x-cron-key = os_settings.cron_secret):
@@ -519,6 +520,18 @@ Deno.serve(async (req) => {
       if (staffId !== "rinat") notify.staff = await notifyStaff(staffId, `🗓 תור חדש: ${name}`, `${svc.name} · ${when}`);
       await db.from("glow_bookings").update({ gcal_event_id, notify }).eq("id", row.id);
       return json({ ok: true, booking: { service: svc.name, min: svc.min, start: new Date(s).toISOString(), end: new Date(e).toISOString(), when, name, token: cancel_token, wa_sent: !!notify.client_wa, deposit, with: multi ? P.name : "" } });
+    }
+    if (mode === "find") {
+      // a client finds her own upcoming appointments by phone + name (to cancel without the link)
+      if (await tooMany("find", ipHash, 10)) return json({ error: "rate" }, 429);
+      await logHit("find", ipHash);
+      const phone = normPhone(body.phone), name = normName(body.name).toLowerCase();
+      if (!phone) return json({ error: "phone" }, 400);
+      if (name.length < 2) return json({ error: "name" }, 400);
+      const { data } = await db.from("glow_bookings").select("name,service_name,starts_at,cancel_token").eq("phone", phone).eq("status", "confirmed").gt("starts_at", new Date().toISOString()).order("starts_at").limit(10);
+      const first = (x: string) => x.split(" ")[0];
+      const mine = (data || []).filter((b: any) => { const n = String(b.name || "").toLowerCase(); return n === name || first(n) === first(name); });
+      return json({ bookings: mine.map((b: any) => ({ token: b.cancel_token, service: b.service_name, when: whenText(Date.parse(b.starts_at)) })) });
     }
     if (mode === "subscribe") {
       if (await tooMany("token", ipHash, 40)) return json({ error: "rate" }, 429);
