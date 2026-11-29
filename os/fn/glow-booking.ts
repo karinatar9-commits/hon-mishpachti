@@ -727,6 +727,19 @@ Deno.serve(async (req) => {
       const who = String(body.who || "rinat"), date = String(body.date || "");
       if (!STAFF_IDS.test(who) || !isDate(date)) return json({ error: "bad" }, 400);
       const src = await calSource(who); if (!src) return json({ connected: false });
+      if (body.all) {
+        // every calendar in her list (any access level): its role and that date's events (times, busy/free; no titles)
+        const t = await accessToken(src.slot);
+        const cl: any = await (await fetch("https://www.googleapis.com/calendar/v3/users/me/calendarList?fields=items(id,primary,selected,hidden,accessRole)", { headers: { Authorization: `Bearer ${t}` } })).json();
+        const out: any[] = [];
+        for (const c of cl.items || []) {
+          const q = new URLSearchParams({ singleEvents: "true", timeMin: new Date(toUtc(date, 0)).toISOString(), timeMax: new Date(toUtc(addDays(date, 1), 0)).toISOString(), maxResults: "50", fields: "items(status,transparency,start,end)" });
+          const r = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(c.id)}/events?${q}`, { headers: { Authorization: `Bearer ${t}` } });
+          const j: any = await r.json().catch(() => ({}));
+          out.push({ n: out.length, primary: !!c.primary, role: c.accessRole, selected: c.selected !== false, hidden: !!c.hidden, kind: /holiday|contacts|birthday/i.test(c.id) ? "system" : /group\.calendar/.test(c.id) ? "secondary" : "account", status: r.status, events: (j.items || []).map((e: any) => ({ s: e.start?.dateTime || e.start?.date, e: e.end?.dateTime || e.end?.date, busy: e.transparency !== "transparent" })) });
+        }
+        return json({ calendars: out });
+      }
       const q = new URLSearchParams({ singleEvents: "true", orderBy: "startTime", timeMin: new Date(toUtc(date, 0)).toISOString(), timeMax: new Date(toUtc(addDays(date, 1), 0)).toISOString(), maxResults: "100", fields: "accessRole,summary,timeZone,items(status,transparency,start,end,eventType)" });
       const c: any = await gcal(S.calendar_id, `events?${q}`, {}, who);
       return json({ connected: true, own: src.own, calendars: (await ownCalendars(who)).length, busy_that_day: (await calendarBusy(S.calendar_id, toUtc(date, 0), toUtc(addDays(date, 1), 0), who)).busy.length, calendar: c.summary || "", tz: c.timeZone, role: c.accessRole, events: (c.items || []).map((e: any) => ({ start: e.start, end: e.end, status: e.status, busy: e.transparency !== "transparent", type: e.eventType })) });
