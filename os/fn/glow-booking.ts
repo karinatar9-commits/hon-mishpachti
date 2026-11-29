@@ -235,24 +235,40 @@ async function calSource(who = "rinat"): Promise<{ slot: string; own: boolean } 
   if (g?.refresh_token && !g?.broken) return { slot: slotOf(who), own: true };
   return who === "rinat" ? { slot: "google", own: false } : null;
 }
-async function gcal(calId: string, path: string, init: RequestInit = {}, who = "rinat") {
+async function gcal(calId: string, path: string, init: RequestInit = {}, who = "rinat", onCal = "") {
   const src = await calSource(who);
   if (!src) throw new Error("not_connected");
   const t = await accessToken(src.slot);
-  const r = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(src.own ? "primary" : calId)}/${path}`, { ...init, headers: { ...(init.headers || {}), Authorization: `Bearer ${t}`, "content-type": "application/json" } });
+  const r = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(onCal || (src.own ? "primary" : calId))}/${path}`, { ...init, headers: { ...(init.headers || {}), Authorization: `Bearer ${t}`, "content-type": "application/json" } });
   const j = r.status === 204 ? {} : await r.json().catch(() => ({}));
   if (!r.ok) { const e: any = new Error(`google ${r.status}: ${String(j?.error?.message || "").slice(0, 200)}`); e.status = r.status; throw e; }
   return j;
 }
 type Busy = { s: number; e: number; id?: string };
 // All busy time in the calendar for a window. Events marked "free" (and cancelled ones) don't block.
+// With her own connection, every calendar she owns or edits in her account counts (not only the main one) — when the
+// connection includes permission to list them; otherwise only the main calendar.
+async function ownCalendars(who: string): Promise<string[]> {
+  const src = await calSource(who); if (!src?.own) return [""];
+  try {
+    const t = await accessToken(src.slot);
+    const r = await fetch("https://www.googleapis.com/calendar/v3/users/me/calendarList?minAccessRole=writer&fields=items(id,primary,selected,hidden,deleted)", { headers: { Authorization: `Bearer ${t}` } });
+    if (!r.ok) return [""];
+    const j = await r.json();
+    const ids = (j.items || []).filter((c: any) => !c.deleted && !c.hidden && (c.primary || c.selected !== false)).map((c: any) => c.primary ? "" : c.id);
+    return ids.length ? ids : [""];
+  } catch (_) { return [""]; }
+}
 async function calendarBusy(calId: string, t0: number, t1: number, who = "rinat"): Promise<{ busy: Busy[]; ids: Map<string, Busy>; role: string }> {
-  const busy: Busy[] = []; const ids = new Map<string, Busy>(); let pageToken = ""; let role = "";
-  for (let page = 0; page < 10; page++) {
+  const busy: Busy[] = []; const ids = new Map<string, Busy>(); let role = "";
+  for (const onCal of await ownCalendars(who)) {
+  let pageToken = "";
+  for (let page = 0; page < 11; page++) {
+    if (page === 10) throw new Error("calendar_too_large");
     const q = new URLSearchParams({ singleEvents: "true", orderBy: "startTime", timeMin: new Date(t0).toISOString(), timeMax: new Date(t1).toISOString(), maxResults: "2500", fields: "accessRole,nextPageToken,items(id,status,transparency,start,end)" });
     if (pageToken) q.set("pageToken", pageToken);
-    const c: any = await gcal(calId, `events?${q}`, {}, who);
-    role = c.accessRole || role;
+    const c: any = await gcal(calId, `events?${q}`, {}, who, onCal);
+    if (!onCal) role = c.accessRole || role;
     for (const ev of c.items || []) {
       if (ev.status === "cancelled") continue;
       const s = ev.start?.dateTime ? Date.parse(ev.start.dateTime) : ev.start?.date ? toUtc(ev.start.date, 0) : NaN;
@@ -262,9 +278,10 @@ async function calendarBusy(calId: string, t0: number, t1: number, who = "rinat"
       if (ev.transparency === "transparent") continue;
       busy.push(b);
     }
-    pageToken = c.nextPageToken || ""; if (!pageToken) return { busy, ids, role };
+    pageToken = c.nextPageToken || ""; if (!pageToken) break;
   }
-  throw new Error("calendar_too_large");
+  }
+  return { busy, ids, role };
 }
 
 // busy times in a person's own Google calendar for the coming weeks — times only, never titles. Events this system
@@ -639,7 +656,7 @@ Deno.serve(async (req) => {
         const st = crypto.randomUUID().replace(/-/g, "");
         await db.from("os_vault").upsert({ key: "google_state", value: { s: st, exp: Date.now() + 15 * 60e3, slot }, updated_at: new Date().toISOString() });
         const u = new URL("https://accounts.google.com/o/oauth2/v2/auth");
-        Object.entries({ client_id: CID, redirect_uri: `${SB_URL}/functions/v1/os-google`, response_type: "code", scope: "openid email https://www.googleapis.com/auth/calendar.events", access_type: "offline", prompt: "consent select_account", state: st }).forEach(([k, v]) => u.searchParams.set(k, v));
+        Object.entries({ client_id: CID, redirect_uri: `${SB_URL}/functions/v1/os-google`, response_type: "code", scope: "openid email https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.calendarlist.readonly", access_type: "offline", prompt: "consent select_account", state: st }).forEach(([k, v]) => u.searchParams.set(k, v));
         return json({ url: u.toString() });
       }
       if (mode === "staff_google_disconnect") {
@@ -664,7 +681,7 @@ Deno.serve(async (req) => {
       const s = crypto.randomUUID().replace(/-/g, "");
       await db.from("os_vault").upsert({ key: "google_state", value: { s, exp: Date.now() + 15 * 60e3, slot: "google_glowcal" }, updated_at: new Date().toISOString() });
       const u = new URL("https://accounts.google.com/o/oauth2/v2/auth");
-      Object.entries({ client_id: CID, redirect_uri: `${SB_URL}/functions/v1/os-google`, response_type: "code", scope: "openid email https://www.googleapis.com/auth/calendar.events", access_type: "offline", prompt: "consent", state: s, login_hint: S.calendar_id || "" }).forEach(([k, v]) => v && u.searchParams.set(k, v));
+      Object.entries({ client_id: CID, redirect_uri: `${SB_URL}/functions/v1/os-google`, response_type: "code", scope: "openid email https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.calendarlist.readonly", access_type: "offline", prompt: "consent", state: s, login_hint: S.calendar_id || "" }).forEach(([k, v]) => v && u.searchParams.set(k, v));
       return json({ url: u.toString() });
     }
     if (mode === "admin_reminded") {
@@ -712,7 +729,7 @@ Deno.serve(async (req) => {
       const src = await calSource(who); if (!src) return json({ connected: false });
       const q = new URLSearchParams({ singleEvents: "true", orderBy: "startTime", timeMin: new Date(toUtc(date, 0)).toISOString(), timeMax: new Date(toUtc(addDays(date, 1), 0)).toISOString(), maxResults: "100", fields: "accessRole,summary,timeZone,items(status,transparency,start,end,eventType)" });
       const c: any = await gcal(S.calendar_id, `events?${q}`, {}, who);
-      return json({ connected: true, own: src.own, calendar: c.summary || "", tz: c.timeZone, role: c.accessRole, events: (c.items || []).map((e: any) => ({ start: e.start, end: e.end, status: e.status, busy: e.transparency !== "transparent", type: e.eventType })) });
+      return json({ connected: true, own: src.own, calendars: (await ownCalendars(who)).length, busy_that_day: (await calendarBusy(S.calendar_id, toUtc(date, 0), toUtc(addDays(date, 1), 0), who)).busy.length, calendar: c.summary || "", tz: c.timeZone, role: c.accessRole, events: (c.items || []).map((e: any) => ({ start: e.start, end: e.end, status: e.status, busy: e.transparency !== "transparent", type: e.eventType })) });
     }
     if (mode === "admin_staff_save") {
       const id = String(body.id || ""); if (!STAFF_IDS.test(id) || id === "rinat") return json({ error: "bad" }, 400);
