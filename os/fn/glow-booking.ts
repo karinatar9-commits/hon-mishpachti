@@ -16,6 +16,14 @@
 //   POST {mode:'admin_reminded', id, kind}    → Rinat sent a reminder from her own WhatsApp (r24|morning)
 // Reminders from Rinat's own phone: every morning her app gets one notification "X reminders to send", and the
 // management app lists them with a WhatsApp button that opens her WhatsApp with the message ready (no Green API).
+// Staff (header x-staff-token = an employee's own secret link; only its hash is stored, in glow_staff.token_hash):
+//   POST {mode:'staff_get'} · {mode:'staff_save', value:{hours,blocks,weekly}} · {mode:'staff_google_url'} ·
+//   {mode:'staff_google_disconnect'} · {mode:'staff_push', sub}
+// Staff: Rinat ('rinat', her settings are the top-level hours/blocks/weekly) plus employees in glow_staff (e.g. Linoy).
+// Every service lists who performs it (services[].staff, in order of preference). A client sees the free times of all
+// of them together; the booking goes to the first one in that order who is free at that time. Each person's own
+// Google calendar (os_vault google_glowcal for Rinat, google_glowcal_<id> for an employee, each connected with her own
+// Google account) blocks only her own time, and her appointments are written only to her calendar.
 // Admin (header x-admin-token = Rinat's secret link, or Karin's app session):
 //   POST {mode:'admin_get'} · {mode:'admin_save', value} · {mode:'admin_cancel', id} · {mode:'admin_test'}
 // WhatsApp bot (header x-bot-key; only its hash is stored, in glow_book_settings.bot_hash):
@@ -39,7 +47,7 @@ const GREEN_ID = (Deno.env.get("GLOW_GREEN_ID") || "").trim();
 const GREEN_TOKEN = (Deno.env.get("GLOW_GREEN_TOKEN") || "").trim();
 const PAGE = "https://glow.goldchain-ai.com/";
 const TZ = "Asia/Jerusalem";
-const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-admin-token", "Access-Control-Allow-Methods": "POST, OPTIONS" };
+const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-admin-token, x-staff-token", "Access-Control-Allow-Methods": "POST, OPTIONS" };
 const json = (o: unknown, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { ...CORS, "Content-Type": "application/json", "Cache-Control": "no-store" } });
 
 // ---------- time (everything the client sees is Israel time; everything stored is UTC) ----------
@@ -66,7 +74,7 @@ const DAYS = ["ראשון", "שני", "שלישי", "רביעי", "חמישי", 
 function whenText(ms: number) { const l = local(ms); const [, m, d] = l.date.split("-").map(Number); return `יום ${DAYS[weekday(l.date)]} ${d}.${m} בשעה ${minStr(l.min)}`; }
 
 // ---------- settings ----------
-type Svc = { id: string; cat: string; name: string; min: number; price: number | null; on: boolean; deposit?: number | null };
+type Svc = { id: string; cat: string; name: string; min: number; price: number | null; on: boolean; deposit?: number | null; staff?: string[] };
 async function loadSettings() {
   const { data } = await db.from("glow_book_settings").select("value,admin_hash,bot_hash").eq("id", "main").maybeSingle();
   return { S: (data?.value || {}) as any, adminHash: data?.admin_hash as string | null, botHash: data?.bot_hash as string | null };
@@ -75,7 +83,8 @@ const clampInt = (v: unknown, lo: number, hi: number, def: number) => { const n 
 const cleanText = (v: unknown, max: number) => String(v ?? "").replace(/[\u0000-\u001f<>]/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
 const isDate = (s: unknown) => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s + "T00:00:00Z"));
 // everything Rinat saves is re-validated here, so a bad value can never break the public page
-function sanitizeSettings(v: any, prev: any) {
+// working hours, one-off blocks and weekly breaks: the same shape for Rinat and for each employee
+function sanitizeAvail(v: any, prev: any) {
   const hours: any = {};
   for (let d = 0; d < 7; d++) {
     const h = v?.hours?.[d] || prev?.hours?.[d] || {};
@@ -94,6 +103,11 @@ function sanitizeSettings(v: any, prev: any) {
     if (wd < 0 || !Number.isFinite(f) || !Number.isFinite(t) || t <= f) return null;
     return { id: cleanText(b.id, 40) || crypto.randomUUID(), wd, from: minStr(f), to: minStr(t), note: cleanText(b.note, 80) };
   }).filter(Boolean);
+  return { hours, blocks, weekly };
+}
+const STAFF_IDS = /^[a-z0-9]{2,20}$/;
+function sanitizeSettings(v: any, prev: any, staffIds: string[] = ["rinat"]) {
+  const { hours, blocks, weekly } = sanitizeAvail(v, prev);
   const seen = new Set<string>();
   const services = (Array.isArray(v?.services) ? v.services : []).slice(0, 40).map((s: any) => {
     const name = cleanText(s?.name, 60); if (!name) return null;
@@ -101,7 +115,8 @@ function sanitizeSettings(v: any, prev: any) {
     while (seen.has(id)) id += "x"; seen.add(id);
     const price = s?.price === "" || s?.price == null ? null : Math.max(0, Math.min(100000, Number(s.price) || 0));
     const deposit = s?.deposit === "" || s?.deposit == null ? null : Math.max(0, Math.min(5000, Math.round(Number(s.deposit) || 0)));
-    return { id, cat: cleanText(s.cat, 40), name, min: clampInt(s.min, 5, 600, 30), price, deposit, on: s.on !== false };
+    const st = (Array.isArray(s?.staff) ? s.staff : ["rinat"]).map((x: unknown) => String(x)).filter((x: string, i: number, a: string[]) => STAFF_IDS.test(x) && staffIds.includes(x) && a.indexOf(x) === i);
+    return { id, cat: cleanText(s.cat, 40), name, min: clampInt(s.min, 5, 600, 30), price, deposit, on: s.on !== false, staff: st.length ? st : ["rinat"] };
   }).filter(Boolean);
   return {
     live: !!v?.live,
@@ -177,6 +192,20 @@ async function isAdmin(req: Request, adminHash: string | null, ipHash: string) {
   return await isKarin(req);
 }
 
+type Person = { id: string; name: string; hours: any; blocks: any[]; weekly: any[]; push?: any[] };
+async function loadPeople(S: any): Promise<Person[]> {
+  const { data } = await db.from("glow_staff").select("id,name,value,active").eq("active", true).order("id");
+  return [{ id: "rinat", name: "רינת", hours: S.hours, blocks: S.blocks || [], weekly: S.weekly || [] },
+    ...(data || []).map((r: any) => ({ id: r.id, name: r.name, ...sanitizeAvail(r.value || {}, {}) }))];
+}
+async function staffFrom(req: Request, ipHash: string) {
+  const t = req.headers.get("x-staff-token") || "";
+  if (t.length < 32 || (await tooMany("staff_fail", ipHash, 10))) return null;
+  const { data } = await db.from("glow_staff").select("id,name,value,push").eq("token_hash", await sha(t)).eq("active", true).maybeSingle();
+  if (!data) { await logHit("staff_fail", ipHash); return null; }
+  return data as any;
+}
+
 // ---------- Google Calendar (through Karin's connection) ----------
 async function vget(k: string) { const { data } = await db.from("os_vault").select("value").eq("key", k).maybeSingle(); return data?.value; }
 async function accessToken(slot = "google"): Promise<string> {
@@ -190,13 +219,17 @@ async function accessToken(slot = "google"): Promise<string> {
   await db.from("os_vault").upsert({ key: slot, value: { ...g, access_token: j.access_token, expires_at: Date.now() + (j.expires_in || 3600) * 1000, broken: false }, updated_at: new Date().toISOString() });
   return j.access_token;
 }
-// Rinat's own connection wins; then the calendar is simply her primary one
-async function calSource(): Promise<{ slot: string; own: boolean }> {
-  const g: any = await vget("google_glowcal");
-  return g?.refresh_token && !g?.broken ? { slot: "google_glowcal", own: true } : { slot: "google", own: false };
+// Rinat: her own connection wins, otherwise Karin's connection to the calendar Rinat shared.
+// An employee: only her own connection; without it she has no calendar (her hours and bookings still count).
+const slotOf = (who: string) => who === "rinat" ? "google_glowcal" : "google_glowcal_" + who;
+async function calSource(who = "rinat"): Promise<{ slot: string; own: boolean } | null> {
+  const g: any = await vget(slotOf(who));
+  if (g?.refresh_token && !g?.broken) return { slot: slotOf(who), own: true };
+  return who === "rinat" ? { slot: "google", own: false } : null;
 }
-async function gcal(calId: string, path: string, init: RequestInit = {}) {
-  const src = await calSource();
+async function gcal(calId: string, path: string, init: RequestInit = {}, who = "rinat") {
+  const src = await calSource(who);
+  if (!src) throw new Error("not_connected");
   const t = await accessToken(src.slot);
   const r = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(src.own ? "primary" : calId)}/${path}`, { ...init, headers: { ...(init.headers || {}), Authorization: `Bearer ${t}`, "content-type": "application/json" } });
   const j = r.status === 204 ? {} : await r.json().catch(() => ({}));
@@ -205,12 +238,12 @@ async function gcal(calId: string, path: string, init: RequestInit = {}) {
 }
 type Busy = { s: number; e: number; id?: string };
 // All busy time in the calendar for a window. Events marked "free" (and cancelled ones) don't block.
-async function calendarBusy(calId: string, t0: number, t1: number): Promise<{ busy: Busy[]; ids: Map<string, Busy>; role: string }> {
+async function calendarBusy(calId: string, t0: number, t1: number, who = "rinat"): Promise<{ busy: Busy[]; ids: Map<string, Busy>; role: string }> {
   const busy: Busy[] = []; const ids = new Map<string, Busy>(); let pageToken = ""; let role = "";
   for (let page = 0; page < 10; page++) {
     const q = new URLSearchParams({ singleEvents: "true", orderBy: "startTime", timeMin: new Date(t0).toISOString(), timeMax: new Date(t1).toISOString(), maxResults: "2500", fields: "accessRole,nextPageToken,items(id,status,transparency,start,end)" });
     if (pageToken) q.set("pageToken", pageToken);
-    const c: any = await gcal(calId, `events?${q}`);
+    const c: any = await gcal(calId, `events?${q}`, {}, who);
     role = c.accessRole || role;
     for (const ev of c.items || []) {
       if (ev.status === "cancelled") continue;
@@ -227,15 +260,15 @@ async function calendarBusy(calId: string, t0: number, t1: number): Promise<{ bu
 }
 
 // ---------- availability ----------
-async function availability(S: any, svc: Svc, opts: { from?: string; days?: number } = {}) {
+// free start times for one person: her hours − her blocks − her calendar − her bookings
+async function availabilityOne(S: any, P: Person, svc: Svc, first: string, nDays: number) {
   const now = Date.now();
   const today = local(now).date;
-  const first = opts.from || today;
-  const nDays = opts.days ?? S.horizon_days;
   const t0 = toUtc(first, 0), t1 = toUtc(addDays(first, nDays), 0);
   let cal: Awaited<ReturnType<typeof calendarBusy>> | null = null; let calError = "";
-  try { cal = await calendarBusy(S.calendar_id, t0 - 86400_000, t1 + 86400_000); } catch (e) { calError = String((e as Error).message || e); }
-  const { data: rows } = await db.from("glow_bookings").select("id,starts_at,ends_at,gcal_event_id").eq("status", "confirmed").gte("ends_at", new Date(t0 - 86400_000).toISOString()).lte("starts_at", new Date(t1 + 86400_000).toISOString());
+  const hasCal = !!(await calSource(P.id));
+  if (hasCal) { try { cal = await calendarBusy(S.calendar_id, t0 - 86400_000, t1 + 86400_000, P.id); } catch (e) { calError = String((e as Error).message || e); } }
+  const { data: rows } = await db.from("glow_bookings").select("id,starts_at,ends_at,gcal_event_id").eq("status", "confirmed").eq("staff", P.id).gte("ends_at", new Date(t0 - 86400_000).toISOString()).lte("starts_at", new Date(t1 + 86400_000).toISOString());
   const busy: Busy[] = cal ? [...cal.busy] : [];
   for (const r of rows || []) {
     const s = Date.parse(r.starts_at), e = Date.parse(r.ends_at);
@@ -252,13 +285,13 @@ async function availability(S: any, svc: Svc, opts: { from?: string; days?: numb
   const days: { date: string; times: string[] }[] = [];
   for (let i = 0; i < nDays; i++) {
     const date = addDays(first, i); if (date < today) continue;
-    const wd = weekday(date); const h = S.hours?.[wd];
+    const wd = weekday(date); const h = P.hours?.[wd];
     const times: string[] = [];
     if (h?.on) {
       const open = hm(h.from), close = hm(h.to);
       const closed: [number, number][] = [];
-      for (const b of S.blocks || []) if (date >= b.from_date && date <= b.to_date) closed.push(b.all_day ? [0, 1440] : [hm(b.from), hm(b.to)]);
-      for (const b of S.weekly || []) if (b.wd === wd) closed.push([hm(b.from), hm(b.to)]);
+      for (const b of P.blocks || []) if (date >= b.from_date && date <= b.to_date) closed.push(b.all_day ? [0, 1440] : [hm(b.from), hm(b.to)]);
+      for (const b of P.weekly || []) if (b.wd === wd) closed.push([hm(b.from), hm(b.to)]);
       for (let m = open; m + svc.min <= close; m += S.step_min) {
         if (closed.some(([a, z]) => m < z && m + svc.min > a)) continue;
         const s = toUtc(date, m), e = s + dur;
@@ -269,7 +302,26 @@ async function availability(S: any, svc: Svc, opts: { from?: string; days?: numb
     }
     days.push({ date, times });
   }
-  return { days, calOk: !!cal, calError, role: cal?.role || "" };
+  // an employee without a connected calendar is planned by her hours alone; a calendar that errors closes her times
+  return { days, calOk: hasCal ? !!cal : true, calError, role: cal?.role || "" };
+}
+// all people who do this treatment, merged: per date each free time and who is free then (in order of preference)
+async function availability(S: any, svc: Svc, opts: { from?: string; days?: number; people?: Person[] } = {}) {
+  const today = local(Date.now()).date;
+  const first = opts.from || today, nDays = opts.days ?? S.horizon_days;
+  const people = opts.people || await loadPeople(S);
+  const who = (svc.staff?.length ? svc.staff : ["rinat"]).map((id) => people.find((p) => p.id === id)).filter(Boolean) as Person[];
+  const res = await Promise.all(who.map((P) => availabilityOne(S, P, svc, first, nDays)));
+  const ok = who.filter((_, i) => res[i].calOk);
+  const days: { date: string; times: string[]; by: Record<string, string[]> }[] = [];
+  for (let i = 0; i < nDays; i++) {
+    const date = addDays(first, i); if (date < today) continue;
+    const by: Record<string, string[]> = {};
+    who.forEach((P, k) => { if (!res[k].calOk) return; for (const t of res[k].days.find((d) => d.date === date)?.times || []) (by[t] ||= []).push(P.id); });
+    days.push({ date, times: Object.keys(by).sort(), by });
+  }
+  const rinat = res[who.findIndex((P) => P.id === "rinat")];
+  return { days, calOk: ok.length > 0, calError: res.map((r) => r.calError).filter(Boolean).join("; "), role: rinat?.role || "" };
 }
 
 // ---------- notifications ----------
@@ -315,6 +367,16 @@ async function notifyRinat(S: any, subject: string, text: string, title = "", sh
   if (keep.length !== subs.length) await db.from("glow_book_settings").update({ admin_push: keep }).eq("id", "main");
   if (!out.push && S.notify_email) { try { await sendMail(S.notify_email, subject, text); out.mail = true; } catch (e) { out.error = String((e as Error).message || e).slice(0, 120); } }
   return out;
+}
+
+// an employee hears about her own appointments on her phone (if she turned notifications on in her app)
+async function notifyStaff(id: string, title: string, short: string) {
+  if (!id || id === "rinat") return null;
+  const { data } = await db.from("glow_staff").select("push").eq("id", id).maybeSingle();
+  const subs: any[] = Array.isArray(data?.push) ? data!.push : []; const keep: any[] = []; let n = 0;
+  for (const sub of subs) { const r = await pushTo(sub, title, short, "/staff.html", "glow-staff"); if (r === "ok") n++; if (r !== "gone") keep.push(sub); }
+  if (keep.length !== subs.length) await db.from("glow_staff").update({ push: keep }).eq("id", id);
+  return n;
 }
 
 const depositFor = (S: any, s: Svc) => !S.deposit_on || (!S.bit_phone && !S.bit_url && !S.paybox_url) ? 0 : (s.deposit != null ? s.deposit : (S.deposit_amount || 0));
@@ -383,23 +445,29 @@ Deno.serve(async (req) => {
       if (date < today || date >= addDays(today, S.horizon_days)) return json({ error: "taken" }, 409);
       const { count } = await db.from("glow_bookings").select("id", { count: "exact", head: true }).eq("phone", phone).eq("status", "confirmed").gte("starts_at", new Date().toISOString());
       if ((count || 0) >= S.max_per_phone) return json({ error: "too_many" }, 409);
-      // check again against the live calendar at the moment of booking
-      const a = await availability(S, svc, { from: date, days: 1 });
+      // check again against the live calendars at the moment of booking, and pick who does it
+      const people = await loadPeople(S);
+      const a = await availability(S, svc, { from: date, days: 1, people });
       if (!a.calOk) return json({ error: "calendar" }, 503);
-      if (!a.days[0]?.times.includes(time)) return json({ error: "taken" }, 409);
+      const free = a.days[0]?.by[time] || [];
+      if (!free.length) return json({ error: "taken" }, 409);
+      const staffId = free[0], P = people.find((x) => x.id === staffId)!;
+      const multi = (svc.staff || []).length > 1 || staffId !== "rinat";
       const s = toUtc(date, hm(time)), e = s + svc.min * 60000;
       const cancel_token = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
       const { data: row, error } = await db.from("glow_bookings").insert({ service_id: svc.id, service_name: svc.name, duration_min: svc.min, price: svc.price, starts_at: new Date(s).toISOString(), ends_at: new Date(e).toISOString(),
-        busy: `[${new Date(s).toISOString()},${new Date(e + S.buffer_min * 60000).toISOString()})`, name, phone, cancel_token, deposit, terms_at: termsVer ? new Date().toISOString() : null, terms_ver: termsVer }).select("id").single();
+        busy: `[${new Date(s).toISOString()},${new Date(e + S.buffer_min * 60000).toISOString()})`, name, phone, cancel_token, deposit, staff: staffId, terms_at: termsVer ? new Date().toISOString() : null, terms_ver: termsVer }).select("id").single();
       if (error) return json({ error: /overlap|exclusion|23P01/i.test(error.message + error.code) ? "taken" : "save" }, error.code === "23P01" ? 409 : 500);
       const notify: any = {}; let gcal_event_id: string | null = null;
       try {
-        const ev: any = await gcal(S.calendar_id, "events", { method: "POST", body: JSON.stringify({
-          summary: `${name} ${phone} - ${svc.name}`,
-          description: `נקבע דרך זימון התורים אונליין.\nלקוחה: ${name}\nטלפון: ${phone}\nטיפול: ${svc.name} (${svc.min} דק׳)${depText}`,
-          start: { dateTime: new Date(s).toISOString(), timeZone: TZ }, end: { dateTime: new Date(e).toISOString(), timeZone: TZ },
-          extendedProperties: { private: { glow_booking: row.id } }, reminders: { useDefault: true } }) });
-        gcal_event_id = ev.id; notify.calendar = true;
+        if (await calSource(staffId)) {
+          const ev: any = await gcal(S.calendar_id, "events", { method: "POST", body: JSON.stringify({
+            summary: `${name} ${phone} - ${svc.name}`,
+            description: `נקבע דרך זימון התורים אונליין.\nלקוחה: ${name}\nטלפון: ${phone}\nטיפול: ${svc.name} (${svc.min} דק׳)${multi ? `\nאצל: ${P.name}` : ""}${depText}`,
+            start: { dateTime: new Date(s).toISOString(), timeZone: TZ }, end: { dateTime: new Date(e).toISOString(), timeZone: TZ },
+            extendedProperties: { private: { glow_booking: row.id } }, reminders: { useDefault: true } }) }, staffId);
+          gcal_event_id = ev.id; notify.calendar = true;
+        }
       } catch (err) {
         // Without the calendar entry the appointment is not real for Rinat — undo it and tell the client to try again.
         await db.from("glow_bookings").delete().eq("id", row.id);
@@ -407,9 +475,11 @@ Deno.serve(async (req) => {
         return json({ error: "calendar" }, 503);
       }
       const when = whenText(s);
-      Object.assign(notify, await notifyRinat(S, `תור חדש: ${name} · ${svc.name} · ${when}`, `נקבע תור חדש דרך זימון התורים 🗓\n\n${name}\n${svc.name} (${svc.min} דק׳)\n${when}\nטלפון: ${phone}${depText}\n\nהתור כבר ביומן שלך.`, `🗓 תור חדש: ${name}`, `${svc.name} · ${when}${deposit ? ` · מקדמה ${deposit.amount} ₪ — לבדוק` : ""}`));
+      const withTxt = multi ? ` · אצל ${P.name}` : "";
+      Object.assign(notify, await notifyRinat(S, `תור חדש: ${name} · ${svc.name} · ${when}${withTxt}`, `נקבע תור חדש דרך זימון התורים 🗓\n\n${name}\n${svc.name} (${svc.min} דק׳)${multi ? `\nאצל: ${P.name}` : ""}\n${when}\nטלפון: ${phone}${depText}${staffId === "rinat" ? "\n\nהתור כבר ביומן שלך." : ""}`, `🗓 תור חדש: ${name}${withTxt}`, `${svc.name} · ${when}${deposit ? ` · מקדמה ${deposit.amount} ₪ — לבדוק` : ""}`));
+      if (staffId !== "rinat") notify.staff = await notifyStaff(staffId, `🗓 תור חדש: ${name}`, `${svc.name} · ${when}`);
       await db.from("glow_bookings").update({ gcal_event_id, notify }).eq("id", row.id);
-      return json({ ok: true, booking: { service: svc.name, min: svc.min, start: new Date(s).toISOString(), end: new Date(e).toISOString(), when, name, token: cancel_token, wa_sent: !!notify.client_wa, deposit } });
+      return json({ ok: true, booking: { service: svc.name, min: svc.min, start: new Date(s).toISOString(), end: new Date(e).toISOString(), when, name, token: cancel_token, wa_sent: !!notify.client_wa, deposit, with: multi ? P.name : "" } });
     }
     if (mode === "subscribe") {
       if (await tooMany("token", ipHash, 40)) return json({ error: "rate" }, 429);
@@ -424,7 +494,7 @@ Deno.serve(async (req) => {
       if (await tooMany("token", ipHash, 40)) return json({ error: "rate" }, 429);
       await logHit("token", ipHash);
       const token = String(body.token || ""); if (!/^[a-f0-9]{64}$/.test(token)) return json({ error: "not_found" }, 404);
-      const { data: b } = await db.from("glow_bookings").select("id,service_name,duration_min,starts_at,ends_at,name,phone,status,gcal_event_id,deposit,attend_confirmed_at").eq("cancel_token", token).maybeSingle();
+      const { data: b } = await db.from("glow_bookings").select("id,service_name,duration_min,starts_at,ends_at,name,phone,status,gcal_event_id,deposit,attend_confirmed_at,staff").eq("cancel_token", token).maybeSingle();
       if (!b) return json({ error: "not_found" }, 404);
       const s = Date.parse(b.starts_at);
       const can = b.status === "confirmed" && s - Date.now() >= S.cancel_hours * 3600_000;
@@ -433,6 +503,7 @@ Deno.serve(async (req) => {
       if (mode === "confirm") {
         if (!view.can_confirm) return json({ ok: true, booking: view });
         await db.from("glow_bookings").update({ attend_confirmed_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq("id", b.id).eq("status", "confirmed");
+        await notifyStaff(b.staff, `✅ ${b.name} אישרה הגעה`, `${b.service_name} · ${view.when}`);
         await notifyRinat(S, `אישור הגעה: ${b.name} · ${view.when}`, `${b.name} אישרה שהיא מגיעה ✅\n${b.service_name}\n${view.when}`, `✅ ${b.name} אישרה הגעה`, `${b.service_name} · ${view.when}`);
         return json({ ok: true, booking: { ...view, attend_confirmed: true, can_confirm: false } });
       }
@@ -440,7 +511,8 @@ Deno.serve(async (req) => {
       if (!can) return json({ error: b.status !== "confirmed" ? "already" : "late", booking: view }, 409);
       const { data: upd } = await db.from("glow_bookings").update({ status: "cancelled", cancelled_by: "client", updated_at: new Date().toISOString() }).eq("id", b.id).eq("status", "confirmed").select("id");
       if (!upd?.length) return json({ error: "already" }, 409);
-      if (b.gcal_event_id) { try { await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_event_id)}`, { method: "DELETE" }); } catch (err) { console.error("calendar delete failed", (err as Error).message); } }
+      if (b.gcal_event_id) { try { await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_event_id)}`, { method: "DELETE" }, b.staff || "rinat"); } catch (err) { console.error("calendar delete failed", (err as Error).message); } }
+      await notifyStaff(b.staff, `❌ ${b.name} ביטלה`, `${b.service_name} · ${view.when}`);
       await notifyRinat(S, `תור בוטל: ${b.name} · ${b.service_name} · ${view.when}`, `${b.name} ביטלה את התור שלה ❌\n\n${b.service_name}\n${view.when}\nטלפון: ${b.phone}\n\nהתור הוסר מהיומן והשעה חזרה להיות פנויה.`, `❌ ${b.name} ביטלה`, `${b.service_name} · ${view.when}`);
       return json({ ok: true, booking: { ...view, status: "cancelled", can_cancel: false } });
     }
@@ -500,7 +572,7 @@ Deno.serve(async (req) => {
       const k = req.headers.get("x-bot-key") || "";
       if (k.length < 32 || !botHash || (await tooMany("bot_fail", ipHash, 20))) return json({ error: "forbidden" }, 403);
       if ((await sha(k)) !== botHash) { await logHit("bot_fail", ipHash); return json({ error: "forbidden" }, 403); }
-      const cols = "id,service_id,service_name,duration_min,price,starts_at,ends_at,name,phone,status,cancelled_by,deposit,gcal_event_id,created_at,updated_at";
+      const cols = "id,service_id,service_name,duration_min,price,starts_at,ends_at,name,phone,status,cancelled_by,deposit,gcal_event_id,created_at,updated_at,staff";
       if (mode === "bot_feed") {
         let q = db.from("glow_bookings").select(cols).order("starts_at").limit(500);
         if (isDate(body.date)) q = q.gte("starts_at", new Date(toUtc(body.date, 0)).toISOString()).lt("starts_at", new Date(toUtc(addDays(body.date, 1), 0)).toISOString());
@@ -516,6 +588,49 @@ Deno.serve(async (req) => {
         if (!b?.deposit) return json({ error: "not_found" }, 404);
         await db.from("glow_bookings").update({ deposit: { ...b.deposit, status: st, checked_at: new Date().toISOString(), checked_by: "bot", ref: cleanText(body.ref, 80) || undefined }, updated_at: new Date().toISOString() }).eq("id", id);
         return json({ ok: true });
+      }
+      return json({ error: "unknown mode" }, 400);
+    }
+
+    // ---- an employee's own app ----
+    if (mode.startsWith("staff_")) {
+      const me = await staffFrom(req, ipHash);
+      if (!me) return json({ error: "forbidden" }, 403);
+      const slot = slotOf(me.id);
+      if (mode === "staff_get") {
+        const g: any = await vget(slot); let calendar: any = { ok: false, connected: !!(g?.refresh_token && !g?.broken) };
+        if (calendar.connected) { try { await calendarBusy("", Date.now(), Date.now() + 86400_000, me.id); calendar = { ok: true, connected: true, email: g.email || "" }; } catch (e) { calendar = { ok: false, connected: true, email: g.email || "", reason: String((e as Error).message || e).slice(0, 120) }; } }
+        const people = await loadPeople(S);
+        const { data: rows } = await db.from("glow_bookings").select("id,service_name,duration_min,starts_at,ends_at,name,phone,status,staff,attend_confirmed_at").eq("status", "confirmed").gte("starts_at", new Date(Date.now() - 14 * 86400_000).toISOString()).order("starts_at").limit(500);
+        let vapid = ""; try { vapid = await pushInit(); } catch (_) { /* no push */ }
+        // she sees everyone's appointments in the shared calendar; client phone numbers only on her own
+        return json({ me: { id: me.id, name: me.name, value: sanitizeAvail(me.value || {}, {}) }, calendar, vapid, push_count: Array.isArray(me.push) ? me.push.length : 0, business: S.business,
+          staff: people.map((p) => ({ id: p.id, name: p.name, hours: p.hours })), services: (S.services || []).filter((x: Svc) => (x.staff || ["rinat"]).includes(me.id)).map((x: Svc) => x.name),
+          bookings: (rows || []).map((b: any) => ({ ...b, phone: b.staff === me.id ? b.phone : "" })) });
+      }
+      if (mode === "staff_save") {
+        const value = sanitizeAvail(body.value || {}, me.value || {});
+        await db.from("glow_staff").update({ value, updated_at: new Date().toISOString() }).eq("id", me.id);
+        return json({ ok: true, value });
+      }
+      if (mode === "staff_google_url") {
+        if (!CID || !CSECRET) return json({ error: "no_client" }, 400);
+        const st = crypto.randomUUID().replace(/-/g, "");
+        await db.from("os_vault").upsert({ key: "google_state", value: { s: st, exp: Date.now() + 15 * 60e3, slot }, updated_at: new Date().toISOString() });
+        const u = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+        Object.entries({ client_id: CID, redirect_uri: `${SB_URL}/functions/v1/os-google`, response_type: "code", scope: "openid email https://www.googleapis.com/auth/calendar.events", access_type: "offline", prompt: "consent select_account", state: st }).forEach(([k, v]) => u.searchParams.set(k, v));
+        return json({ url: u.toString() });
+      }
+      if (mode === "staff_google_disconnect") {
+        await db.from("os_vault").upsert({ key: slot, value: {}, updated_at: new Date().toISOString() });
+        return json({ ok: true });
+      }
+      if (mode === "staff_push") {
+        const sub = validSub(body.sub); if (!sub) return json({ error: "bad" }, 400);
+        const list = (Array.isArray(me.push) ? me.push : []).filter((x: any) => x.endpoint !== sub.endpoint); list.push(sub);
+        await db.from("glow_staff").update({ push: list.slice(-5) }).eq("id", me.id);
+        const r = await pushTo(sub, "Glow · " + me.name, "ההתראות פעילות ✓ כאן יופיעו התורים החדשים שלך.", "/staff.html", "glow-staff");
+        return json({ ok: r === "ok" });
       }
       return json({ error: "unknown mode" }, 400);
     }
@@ -554,17 +669,39 @@ Deno.serve(async (req) => {
     }
     if (mode === "admin_get" || mode === "admin_test") {
       let calendar: any = { ok: false };
-      const src = await calSource(); const gv: any = src.own ? await vget("google_glowcal") : null;
+      const src = (await calSource())!; const gv: any = src.own ? await vget("google_glowcal") : null;
       try { const c = await calendarBusy(S.calendar_id, Date.now(), Date.now() + 86400_000); calendar = { ok: true, write: ["owner", "writer"].includes(c.role), role: c.role, own: src.own, email: gv?.email || "" }; }
       catch (e) { const st = (e as any).status; calendar = { ok: false, reason: st === 404 ? "not_shared" : String((e as Error).message || e).slice(0, 120) }; }
-      const { data: upcoming } = await db.from("glow_bookings").select("id,service_name,duration_min,starts_at,ends_at,name,phone,status,cancelled_by,created_at,deposit,attend_confirmed_at,reminders,cancel_token").gte("starts_at", new Date(Date.now() - 86400_000).toISOString()).order("starts_at").limit(200);
+      const { data: upcoming } = await db.from("glow_bookings").select("id,service_name,duration_min,starts_at,ends_at,name,phone,status,cancelled_by,created_at,deposit,attend_confirmed_at,reminders,cancel_token,staff").gte("starts_at", new Date(Date.now() - 14 * 86400_000).toISOString()).order("starts_at").limit(500);
+      const { data: srows } = await db.from("glow_staff").select("id,name,active,value,token_hash,push").order("id");
+      const staff = [];
+      for (const r of srows || []) { const g: any = await vget(slotOf(r.id)); staff.push({ id: r.id, name: r.name, active: r.active, value: sanitizeAvail(r.value || {}, {}), has_link: !!r.token_hash, push_count: Array.isArray(r.push) ? r.push.length : 0, calendar: g?.refresh_token && !g?.broken ? (g.email || "מחובר") : "" }); }
       const kg: any = await vget("google");
       let vapid = ""; try { vapid = await pushInit(); } catch (_) { /* no push */ }
       const { data: ap } = await db.from("glow_book_settings").select("admin_push").eq("id", "main").maybeSingle();
-      return json({ value: S, calendar, share_with: kg?.email || "", vapid, admin_push_count: Array.isArray(ap?.admin_push) ? ap!.admin_push.length : 0, page: PAGE, bookings: (upcoming || []).map((b: any) => ({ ...b, when: whenText(Date.parse(b.starts_at)) })) });
+      return json({ value: S, staff, calendar, share_with: kg?.email || "", vapid, admin_push_count: Array.isArray(ap?.admin_push) ? ap!.admin_push.length : 0, page: PAGE, bookings: (upcoming || []).map((b: any) => ({ ...b, when: whenText(Date.parse(b.starts_at)) })) });
+    }
+    if (mode === "admin_staff_save") {
+      const id = String(body.id || ""); if (!STAFF_IDS.test(id) || id === "rinat") return json({ error: "bad" }, 400);
+      const { data: cur } = await db.from("glow_staff").select("value").eq("id", id).maybeSingle(); if (!cur) return json({ error: "not_found" }, 404);
+      const value = sanitizeAvail(body.value || {}, cur.value || {});
+      const patch: any = { value, updated_at: new Date().toISOString() };
+      if (typeof body.name === "string" && cleanText(body.name, 30)) patch.name = cleanText(body.name, 30);
+      if (typeof body.active === "boolean") patch.active = body.active;
+      await db.from("glow_staff").update(patch).eq("id", id);
+      return json({ ok: true, value });
+    }
+    if (mode === "admin_staff_link") {
+      // a new secret link for an employee; the previous one stops working
+      const id = String(body.id || ""); if (!STAFF_IDS.test(id) || id === "rinat") return json({ error: "bad" }, 400);
+      const t = [...crypto.getRandomValues(new Uint8Array(24))].map((x) => x.toString(16).padStart(2, "0")).join("");
+      const { data: upd } = await db.from("glow_staff").update({ token_hash: await sha(t), updated_at: new Date().toISOString() }).eq("id", id).select("id");
+      if (!upd?.length) return json({ error: "not_found" }, 404);
+      return json({ ok: true, link: `${PAGE}staff.html#k=${t}` });
     }
     if (mode === "admin_save") {
-      const value = sanitizeSettings(body.value, S);
+      const { data: ids } = await db.from("glow_staff").select("id");
+      const value = sanitizeSettings(body.value, S, ["rinat", ...(ids || []).map((r: any) => r.id)]);
       const { error } = await db.from("glow_book_settings").update({ value, updated_at: new Date().toISOString() }).eq("id", "main");
       if (error) return json({ error: "save" }, 500);
       return json({ ok: true, value });
@@ -579,12 +716,13 @@ Deno.serve(async (req) => {
     }
     if (mode === "admin_cancel") {
       if (!/^[0-9a-f-]{36}$/.test(String(body.id || ""))) return json({ error: "not_found" }, 404);
-      const { data: cur } = await db.from("glow_bookings").select("starts_at,deposit").eq("id", String(body.id)).maybeSingle();
+      const { data: cur } = await db.from("glow_bookings").select("starts_at,deposit,staff,name,service_name").eq("id", String(body.id)).maybeSingle();
       const late = !!cur && Date.parse(cur.starts_at) - Date.now() < S.cancel_hours * 3600_000;
       const dep = cur?.deposit ? { ...cur.deposit, kept: late } : null;
       const { data: b } = await db.from("glow_bookings").update({ status: "cancelled", cancelled_by: "rinat", deposit: dep, updated_at: new Date().toISOString() }).eq("id", String(body.id || "")).eq("status", "confirmed").select("gcal_event_id").maybeSingle();
       if (!b) return json({ error: "not_found" }, 404);
-      if (b.gcal_event_id) { try { await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_event_id)}`, { method: "DELETE" }); } catch (_) { /* already gone */ } }
+      if (b.gcal_event_id) { try { await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_event_id)}`, { method: "DELETE" }, cur?.staff || "rinat"); } catch (_) { /* already gone */ } }
+      if (cur?.staff && cur.staff !== "rinat") await notifyStaff(cur.staff, `❌ תור בוטל: ${cur.name}`, `${cur.service_name} · ${whenText(Date.parse(cur.starts_at))}`);
       return json({ ok: true });
     }
     return json({ error: "unknown mode" }, 400);
