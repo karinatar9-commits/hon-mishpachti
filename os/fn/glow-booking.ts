@@ -504,7 +504,7 @@ Deno.serve(async (req) => {
             summary: `${name} ${phone} - ${svc.name}`,
             description: `נקבע דרך זימון התורים אונליין.\nלקוחה: ${name}\nטלפון: ${phone}\nטיפול: ${svc.name} (${svc.min} דק׳)${multi ? `\nאצל: ${P.name}` : ""}${depText}`,
             start: { dateTime: new Date(s).toISOString(), timeZone: TZ }, end: { dateTime: new Date(e).toISOString(), timeZone: TZ },
-            extendedProperties: { private: { glow_booking: row.id } }, reminders: { useDefault: true }, ...(EVENT_COLOR[staffId] ? { colorId: EVENT_COLOR[staffId] } : {}) }) }, staffId);
+            extendedProperties: { private: { glow_booking: row.id } }, reminders: { useDefault: false, overrides: [{ method: "popup", minutes: 1440 }, { method: "popup", minutes: 30 }] }, ...(EVENT_COLOR[staffId] ? { colorId: EVENT_COLOR[staffId] } : {}) }) }, staffId);
           gcal_event_id = ev.id; notify.calendar = true;
         }
       } catch (err) {
@@ -603,7 +603,31 @@ Deno.serve(async (req) => {
           if (n) digest = await notifyRinat(S, `${n} תזכורות לשלוח היום`, `יש ${n} לקוחות לשלוח להן תזכורת בווצאפ (להיום ולתורים של עוד יומיים). באפליקציה: לשונית "תורים" ← "תזכורות לשלוח".`, `📲 ${n} תזכורות לשלוח`, "לחצי כדי לשלוח מהווצאפ שלך בלחיצה לכל לקוחה");
         }
       }
-      return json({ ok: true, sent, digest });
+      // every evening at 20:00: each of them gets tomorrow's appointments (only when she has any)
+      let evening: any = null;
+      if (nowL.min >= 20 * 60) {
+        const tomorrow = addDays(today, 1), tag = "eve:" + today;
+        const { count: done } = await db.from("glow_book_log").select("id", { count: "exact", head: true }).eq("kind", tag);
+        if (!done) {
+          await db.from("glow_book_log").insert({ kind: tag });
+          const { data: tb } = await db.from("glow_bookings").select("starts_at,name,service_name,staff").eq("status", "confirmed")
+            .gte("starts_at", new Date(toUtc(tomorrow, 0)).toISOString()).lt("starts_at", new Date(toUtc(addDays(tomorrow, 1), 0)).toISOString()).order("starts_at");
+          const people = await loadPeople(S); evening = {};
+          const lines = (list: any[]) => list.map((b) => `${minStr(local(Date.parse(b.starts_at)).min)} ${b.name} · ${b.service_name}`).join("\n");
+          for (const P of people) {
+            const mine = (tb || []).filter((b: any) => (b.staff || "rinat") === P.id);
+            const others = P.id === "rinat" ? (tb || []).filter((b: any) => (b.staff || "rinat") !== "rinat") : [];
+            if (!mine.length && !others.length) continue;
+            const title = mine.length ? `🗓 מחר: ${mine.length === 1 ? "תור אחד" : mine.length + " תורים"}` : "🗓 מחר בקליניקה";
+            const first = mine[0] ? `ראשון ב-${minStr(local(Date.parse(mine[0].starts_at)).min)}: ${mine[0].name} · ${mine[0].service_name}` : "";
+            const otherTxt = others.length ? people.filter((x) => x.id !== "rinat").map((x) => { const n = others.filter((b: any) => b.staff === x.id).length; return n ? `${x.name}: ${n}` : ""; }).filter(Boolean).join(", ") : "";
+            const short = [first, mine.length > 1 ? `ועוד ${mine.length - 1}` : "", otherTxt ? `(${otherTxt})` : ""].filter(Boolean).join(" · ");
+            if (P.id === "rinat") evening.rinat = await notifyRinat(S, `${title} · ${tomorrow}`, `${lines(mine) || "אין לך תורים מחר."}${others.length ? `\n\nתורים של הצוות:\n${lines(others)}` : ""}`, title, short);
+            else evening[P.id] = await notifyStaff(P.id, title, short);
+          }
+        }
+      }
+      return json({ ok: true, sent, digest, evening });
     }
 
     // ---- WhatsApp bot ----
