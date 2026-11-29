@@ -1103,6 +1103,8 @@ ${i.result}`:"",o?`הוראות של קרין: ${o}`:""].filter(Boolean).join(`
       items:[["home","☀️","הבוקר שלי"],["approvals","✋","ממתין לאישור",()=>cnt.approvals()],["tasks","✅","המשימות שלי",()=>cnt.tasksLate()]]},
     {id:"tasks",ic:"✅",bg:"linear-gradient(135deg,#34d399,#059669)",t:"משימות",sub:"כל העסקים יחד",n:()=>cnt.tasksOpen(),unit:"פתוחות",urg:()=>cnt.tasksLate(),urgT:"באיחור",
       items:[["tasks","✅","כל המשימות",()=>cnt.tasksLate()],["jobs","⏱️","משמרות הסוכנים"]]},
+    {id:"goals",ic:"🎯",bg:"linear-gradient(135deg,#a78bfa,#7c3aed)",t:"יעדים",sub:"מה אני רוצה להשיג החודש",n:()=>window.__gOpen||0,unit:"יעדים פתוחים",urg:()=>0,urgT:"",
+      items:[["goals","🎯","הצבת יעדים"]]},
     {id:"mkt",ic:"📣",bg:"linear-gradient(135deg,#f472b6,#db2777)",t:"שיווק ותוכן",sub:"Glow House · העסק שלי",n:()=>cnt.vidsReview(),unit:"תוכן לאישור",urg:()=>cnt.vidsReview(),urgT:"לאישור",
       items:[["glow-hub","✨","מרכז השיווק Glow"],["mkt-factory","🎬","מפעל תוכן · ליה",()=>cnt.vidsReview()],["mkt-meta","📢","קמפיינים ומודעות"],["mkt-ig","📸","אינסטגרם"],["mkt-fb","👍","פייסבוק"],["mkt-mail","✉️","מיילים"],["mkt-text","✍️","פוסט טקסט"],["mkt-config","🎨","מותג ושיווק"]]},
     {id:"leads",ic:"🧲",bg:"linear-gradient(135deg,#ef4444,#b91c1c)",t:"לידים ומכירות",sub:"כל העסקים",n:()=>cnt.leadsOpen(),unit:"לידים פתוחים",urg:()=>cnt.leadsNew(),urgT:"חדשים",
@@ -1361,7 +1363,7 @@ ${i.result}`:"",o?`הוראות של קרין: ${o}`:""].filter(Boolean).join(`
 // ---------- Goals: monthly goals with a deadline, mark done, and mark whether it worked (os_goals, RLS Karin only) ----------
 (()=>{
   let G=null, asked=!1, edit=null;
-  const load=async()=>{const{data}=await y.from("os_goals").select("*").order("deadline",{ascending:!0,nullsFirst:!0}).order("sort");G=data||[];O==="goals"&&q(!1)};
+  const load=async()=>{const{data}=await y.from("os_goals").select("*").order("deadline",{ascending:!0,nullsFirst:!0}).order("sort");G=data||[];window.__gOpen=G.filter(g=>g.kind==="goal"&&g.status!=="done").length;O==="goals"&&q(!1)};setTimeout(()=>load().then(()=>O==="cats"&&q(!1)),5e3);
   const save=async(id,row)=>{row.updated_at=new Date().toISOString();const r=id?await y.from("os_goals").update(row).eq("id",id):await y.from("os_goals").insert(row);if(r.error){f(r.error.message);return}await load()};
   const days=d0=>Math.ceil((new Date(d0+"T23:59")-new Date())/864e5);
   const ST={open:["⬜","לא התחלתי"],doing:["🔄","בתהליך"],done:["✅","הושלם"]};
