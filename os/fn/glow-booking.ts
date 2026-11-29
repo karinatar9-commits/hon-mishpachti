@@ -247,7 +247,7 @@ async function gcal(calId: string, path: string, init: RequestInit = {}, who = "
   if (!r.ok) { const e: any = new Error(`google ${r.status}: ${String(j?.error?.message || "").slice(0, 200)}`); e.status = r.status; throw e; }
   return j;
 }
-type Busy = { s: number; e: number; id?: string };
+type Busy = { s: number; e: number; id?: string; t?: string };
 // All busy time in the calendar for a window. Events marked "free" (and cancelled ones) don't block.
 // With her own connection, every calendar she owns or edits in her account counts (not only the main one) — when the
 // connection includes permission to list them; otherwise only the main calendar.
@@ -268,7 +268,7 @@ async function calendarBusy(calId: string, t0: number, t1: number, who = "rinat"
   let pageToken = "";
   for (let page = 0; page < 11; page++) {
     if (page === 10) throw new Error("calendar_too_large");
-    const q = new URLSearchParams({ singleEvents: "true", orderBy: "startTime", timeMin: new Date(t0).toISOString(), timeMax: new Date(t1).toISOString(), maxResults: "2500", fields: "accessRole,nextPageToken,items(id,status,transparency,start,end)" });
+    const q = new URLSearchParams({ singleEvents: "true", orderBy: "startTime", timeMin: new Date(t0).toISOString(), timeMax: new Date(t1).toISOString(), maxResults: "2500", fields: "accessRole,nextPageToken,items(id,status,transparency,start,end,summary)" });
     if (pageToken) q.set("pageToken", pageToken);
     const c: any = await gcal(calId, `events?${q}`, {}, who, onCal);
     if (!onCal) role = c.accessRole || role;
@@ -277,7 +277,7 @@ async function calendarBusy(calId: string, t0: number, t1: number, who = "rinat"
       const s = ev.start?.dateTime ? Date.parse(ev.start.dateTime) : ev.start?.date ? toUtc(ev.start.date, 0) : NaN;
       const e = ev.end?.dateTime ? Date.parse(ev.end.dateTime) : ev.end?.date ? toUtc(ev.end.date, 0) : NaN;
       if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) continue;
-      const b = { s, e, id: ev.id }; ids.set(ev.id, b);
+      const b = { s, e, id: ev.id, t: cleanText(ev.summary, 80) }; ids.set(ev.id, b);
       if (ev.transparency === "transparent") continue;
       busy.push(b);
     }
@@ -287,7 +287,7 @@ async function calendarBusy(calId: string, t0: number, t1: number, who = "rinat"
   return { busy, ids, role };
 }
 
-// busy times in a person's own Google calendar for the coming weeks — times only, never titles. Events this system
+// busy times in a person's own Google calendar for the coming weeks, with the event title (shown in the apps' calendar). Events this system
 // wrote for its own bookings are left out (those are shown as bookings).
 async function calBusyList(S: any, who: string, days = 45) {
   if (!(await calSource(who))) return { ok: false, connected: false, busy: [] as { s: string; e: string }[] };
@@ -295,7 +295,7 @@ async function calBusyList(S: any, who: string, days = 45) {
     const t0 = Date.now() - 86400_000, c = await calendarBusy(S.calendar_id, t0, t0 + days * 86400_000, who);
     const { data: own } = await db.from("glow_bookings").select("gcal_event_id").eq("staff", who).not("gcal_event_id", "is", null).gte("ends_at", new Date(t0).toISOString());
     const mine = new Set((own || []).map((r: any) => r.gcal_event_id));
-    return { ok: true, connected: true, busy: c.busy.filter((b) => !mine.has(b.id)).map((b) => ({ s: new Date(b.s).toISOString(), e: new Date(b.e).toISOString() })) };
+    return { ok: true, connected: true, busy: c.busy.filter((b) => !mine.has(b.id)).map((b) => ({ s: new Date(b.s).toISOString(), e: new Date(b.e).toISOString(), t: b.t || "" })) };
   } catch (_) { return { ok: false, connected: true, busy: [] }; }
 }
 
