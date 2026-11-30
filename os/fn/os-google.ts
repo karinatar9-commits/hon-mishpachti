@@ -272,6 +272,7 @@ async function sendApproved() {
   const done: string[] = [];
   for (const a of rows || []) {
     if (a.payload?.resolving) continue; // the real check is still running — send the checked version next round
+    if (a.payload?.not_before && Date.parse(a.payload.not_before) > Date.now()) continue; // scheduled for later
     try {
       // claim the row first so two runs never send twice
       const { data: claimed } = await db.from("os_actions").update({ status: "sending" }).eq("id", a.id).eq("status", "approved").select("id");
@@ -283,7 +284,7 @@ async function sendApproved() {
         if (p.reply_to_thread) {
           try { const t: any = await gapi(`threads/${p.reply_to_thread}?format=metadata&metadataHeaders=Message-ID`); const lastMsg = t.messages?.[t.messages.length - 1]; const mid = hdr(lastMsg, "Message-ID"); threadId = t.id; if (mid) extra = [`In-Reply-To: ${mid}`, `References: ${mid}`]; } catch (_) { /* send as new */ }
         }
-        await gapi("messages/send", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ raw: await rawMail(p, g?.email || "me", extra), ...(threadId ? { threadId } : {}) }) });
+        await gapi("messages/send", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ raw: await rawMail(p, (typeof p.from_email === "string" && /^[^@\s]+@goldchain-ai\.com$/.test(p.from_email)) ? p.from_email : (g?.email || "me"), extra), ...(threadId ? { threadId } : {}) }) });
         await db.from("os_actions").update({ status: "done", done_at: new Date().toISOString(), result: `נשלח ל-${[].concat(p.to).join(", ")}${(p.attachments || []).length ? ` · ${p.attachments.length} קבצים מצורפים` : ""}` }).eq("id", a.id);
       } else if (a.type === "calendar") {
         const ev = { summary: p.title || a.title, description: p.description || "", start: { dateTime: p.start, timeZone: "Asia/Jerusalem" }, end: { dateTime: p.end || p.start, timeZone: "Asia/Jerusalem" }, attendees: (p.attendees || []).map((e: string) => ({ email: e })) };
