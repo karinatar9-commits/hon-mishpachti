@@ -302,6 +302,38 @@ async function calBusyList(S: any, who: string, days = 45) {
   } catch (_) { return { ok: false, connected: true, busy: [] }; }
 }
 
+// Every few minutes (from the cron): an appointment whose event was deleted from that person's Google calendar is
+// cancelled here too, so its time is free again; an event that was moved moves the appointment. Rinat (and the
+// employee, for her own) gets a notification.
+async function syncCalendars(S: any) {
+  const now = Date.now(), out: any = {};
+  for (const P of await loadPeople(S)) {
+    if (!(await calSource(P.id))) continue;
+    const { data: rows } = await db.from("glow_bookings").select("id,name,service_name,starts_at,ends_at,gcal_event_id").eq("status", "confirmed").eq("staff", P.id).not("gcal_event_id", "is", null).gt("ends_at", new Date(now).toISOString()).order("starts_at").limit(300);
+    if (!rows?.length) continue;
+    let cal: Awaited<ReturnType<typeof calendarBusy>>;
+    try { cal = await calendarBusy(S.calendar_id, now - 3600_000, Date.parse(rows[rows.length - 1].ends_at) + 86400_000, P.id); } catch (_) { out[P.id] = "calendar_error"; continue; }
+    let cancelled = 0, moved = 0;
+    for (const r of rows) {
+      const ev = cal.ids.get(r.gcal_event_id), s = Date.parse(r.starts_at), e = Date.parse(r.ends_at);
+      if (!ev) {
+        const { data: done } = await db.from("glow_bookings").update({ status: "cancelled", cancelled_by: "calendar", updated_at: new Date().toISOString() }).eq("id", r.id).eq("status", "confirmed").select("id");
+        if (done?.length) {
+          cancelled++;
+          const when = whenText(s);
+          await notifyRinat(S, `בוטל ביומן: ${r.name} · ${when}`, `התור של ${r.name} (${r.service_name}, ${when}) נמחק מהיומן${P.id !== "rinat" ? " של " + P.name : ""}, ולכן בוטל גם בזימון התורים. השעה פנויה שוב לקביעה.`, `🗓 בוטל ביומן: ${r.name}`, `${r.service_name} · ${when} · השעה פנויה שוב`);
+          if (P.id !== "rinat") await notifyStaff(P.id, `🗓 בוטל: ${r.name}`, `${r.service_name} · ${when} · השעה פנויה שוב`);
+        }
+      } else if (ev.s !== s || ev.e !== e) {
+        moved++;
+        await db.from("glow_bookings").update({ starts_at: new Date(ev.s).toISOString(), ends_at: new Date(ev.e).toISOString(), busy: `[${new Date(ev.s).toISOString()},${new Date(ev.e + S.buffer_min * 60000).toISOString()})`, updated_at: new Date().toISOString() }).eq("id", r.id).then(() => {}, () => {});
+      }
+    }
+    out[P.id] = { checked: rows.length, cancelled, moved };
+  }
+  return out;
+}
+
 // ---------- availability ----------
 // free start times for one person: her hours − her blocks − her calendar − her bookings
 async function availabilityOne(S: any, P: Person, svc: Svc, first: string, nDays: number) {
@@ -583,6 +615,7 @@ Deno.serve(async (req) => {
       const { data: cs } = await db.from("os_settings").select("value").eq("key", "cron_secret").maybeSingle();
       if (!ck || !cs?.value?.k || ck !== cs.value.k) return json({ error: "forbidden" }, 403);
       const now = Date.now(), nowL = local(now), today = nowL.date;
+      const synced = await syncCalendars(S);
       const lead = S.cancel_hours + 24, cutMs = S.cancel_hours * 3600_000;
       const dayWord = (d: string) => d === today ? "היום" : d === addDays(today, 1) ? "מחר" : d === addDays(today, 2) ? "מחרתיים" : "ביום " + DAYS[weekday(d)];
       const { data: rows } = await db.from("glow_bookings").select("id,service_name,starts_at,name,phone,status,reminders,attend_confirmed_at,cancel_token,created_at,deposit,push")
@@ -648,7 +681,7 @@ Deno.serve(async (req) => {
           }
         }
       }
-      return json({ ok: true, sent, digest, evening });
+      return json({ ok: true, synced, sent, digest, evening });
     }
 
     // ---- WhatsApp bot ----
