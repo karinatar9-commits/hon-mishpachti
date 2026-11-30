@@ -491,13 +491,15 @@ Deno.serve(async (req) => {
       const n = S.show_per_day || 0;
       const thin = (t: string[], seed: string) => {
         if (!n || t.length <= n) return t;
-        const out: string[] = [];
-        for (let i = 0; i < n; i++) {
-          const part = t.slice(Math.floor(i * t.length / n), Math.floor((i + 1) * t.length / n));
-          let h = 0; for (const c of seed + i) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-          if (part.length) out.push(part[h % part.length]);
+        // always the first and the last free time of the day (mornings and evenings stay visible), the rest spread
+        // evenly between them with a small shift that stays the same for that date
+        let h = 0; for (const c of seed) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+        const out = new Set<number>([0, t.length - 1]);
+        for (let i = 1; i < n - 1; i++) {
+          const base = (i * (t.length - 1)) / (n - 1), jit = ((h >> (i * 3)) % 3) - 1;
+          out.add(Math.min(t.length - 2, Math.max(1, Math.round(base) + jit)));
         }
-        return out;
+        return [...out].sort((x, y) => x - y).map((i) => t[i]);
       };
       return json({ days: a.days.filter((d) => d.times.length).map((d) => ({ date: d.date, times: thin(d.times, d.date + svc.id) })) });
     }
