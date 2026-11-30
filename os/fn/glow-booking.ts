@@ -75,7 +75,7 @@ const DAYS = ["ראשון", "שני", "שלישי", "רביעי", "חמישי", 
 function whenText(ms: number) { const l = local(ms); const [, m, d] = l.date.split("-").map(Number); return `יום ${DAYS[weekday(l.date)]} ${d}.${m} בשעה ${minStr(l.min)}`; }
 
 // ---------- settings ----------
-type Svc = { id: string; cat: string; name: string; min: number; price: number | null; on: boolean; deposit?: number | null; staff?: string[] };
+type Svc = { id: string; cat: string; name: string; min: number; price: number | null; on: boolean; deposit?: number | null; staff?: string[]; staff_extra?: { id: string; from: string; to: string }[] };
 async function loadSettings() {
   const { data } = await db.from("glow_book_settings").select("value,admin_hash,bot_hash").eq("id", "main").maybeSingle();
   return { S: (data?.value || {}) as any, adminHash: data?.admin_hash as string | null, botHash: data?.bot_hash as string | null };
@@ -125,7 +125,10 @@ function sanitizeSettings(v: any, prev: any, staffIds: string[] = ["rinat"]) {
     const price = s?.price === "" || s?.price == null ? null : Math.max(0, Math.min(100000, Number(s.price) || 0));
     const deposit = s?.deposit === "" || s?.deposit == null ? null : Math.max(0, Math.min(5000, Math.round(Number(s.deposit) || 0)));
     const st = (Array.isArray(s?.staff) ? s.staff : ["rinat"]).map((x: unknown) => String(x)).filter((x: string, i: number, a: string[]) => STAFF_IDS.test(x) && staffIds.includes(x) && a.indexOf(x) === i);
-    return { id, cat: cleanText(s.cat, 40), name, min: clampInt(s.min, 5, 600, 30), price, deposit, on: s.on !== false, staff: st.length ? st : ["rinat"] };
+    // extra people for this treatment on a date range only (e.g. Rinat also does full-body laser for two weeks)
+    const today = new Date().toISOString().slice(0, 10);
+    const staff_extra = (Array.isArray(s?.staff_extra) ? s.staff_extra : []).filter((x: any) => STAFF_IDS.test(String(x?.id)) && staffIds.includes(String(x.id)) && isDate(x?.from) && isDate(x?.to) && x.to >= x.from && x.to >= addDays(today, -1)).slice(0, 10).map((x: any) => ({ id: String(x.id), from: x.from, to: x.to }));
+    return { id, cat: cleanText(s.cat, 40), name, min: clampInt(s.min, 5, 600, 30), price, deposit, on: s.on !== false, staff: st.length ? st : ["rinat"], ...(staff_extra.length ? { staff_extra } : {}) };
   }).filter(Boolean);
   return {
     live: !!v?.live,
@@ -350,14 +353,19 @@ async function availability(S: any, svc: Svc, opts: { from?: string; days?: numb
   const today = local(Date.now()).date;
   const first = opts.from || today, nDays = opts.days ?? S.horizon_days;
   const people = opts.people || await loadPeople(S);
-  const who = (svc.staff?.length ? svc.staff : ["rinat"]).map((id) => people.find((p) => p.id === id)).filter(Boolean) as Person[];
+  const base = svc.staff?.length ? svc.staff : ["rinat"];
+  const extra = (svc.staff_extra || []).filter((x) => !base.includes(x.id) && x.to >= first && x.from <= addDays(first, nDays));
+  const ids = [...base, ...extra.map((x) => x.id).filter((id, i, a) => a.indexOf(id) === i)];
+  const who = ids.map((id) => people.find((p) => p.id === id)).filter(Boolean) as Person[];
+  // a person who is only an extra for this treatment counts only inside her date ranges
+  const inRange = (id: string, date: string) => base.includes(id) || extra.some((x) => x.id === id && date >= x.from && date <= x.to);
   const res = await Promise.all(who.map((P) => availabilityOne(S, P, svc, first, nDays)));
   const ok = who.filter((_, i) => res[i].calOk);
   const days: { date: string; times: string[]; by: Record<string, string[]> }[] = [];
   for (let i = 0; i < nDays; i++) {
     const date = addDays(first, i); if (date < today) continue;
     const by: Record<string, string[]> = {};
-    who.forEach((P, k) => { if (!res[k].calOk) return; for (const t of res[k].days.find((d) => d.date === date)?.times || []) (by[t] ||= []).push(P.id); });
+    who.forEach((P, k) => { if (!res[k].calOk || !inRange(P.id, date)) return; for (const t of res[k].days.find((d) => d.date === date)?.times || []) (by[t] ||= []).push(P.id); });
     days.push({ date, times: Object.keys(by).sort(), by });
   }
   const rinat = res[who.findIndex((P) => P.id === "rinat")];
@@ -492,7 +500,7 @@ Deno.serve(async (req) => {
       const free = a.days[0]?.by[time] || [];
       if (!free.length) return json({ error: "taken" }, 409);
       const staffId = free[0], P = people.find((x) => x.id === staffId)!;
-      const multi = (svc.staff || []).length > 1 || staffId !== "rinat";
+      const multi = (svc.staff || []).length > 1 || (svc.staff_extra || []).length > 0 || staffId !== "rinat";
       const s = toUtc(date, hm(time)), e = s + svc.min * 60000;
       const cancel_token = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
       const { data: row, error } = await db.from("glow_bookings").insert({ service_id: svc.id, service_name: svc.name, duration_min: svc.min, price: svc.price, starts_at: new Date(s).toISOString(), ends_at: new Date(e).toISOString(),
