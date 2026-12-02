@@ -654,7 +654,7 @@ Deno.serve(async (req) => {
           try {
             const o = await graph(`${it.id}?fields=name,campaign{name}`, tok);
             const cname = o.campaign?.name || o.name || "";
-            if (!String(cname).startsWith("Glow OS")) throw new Error("not a Glow OS object");
+            if (!String(cname).startsWith("Glow OS") && !String(o.name || "").startsWith("Glow OS")) throw new Error("not a Glow OS object"); // our own ad inside an older campaign counts too
             const st = it.status === "ACTIVE" ? "ACTIVE" : "PAUSED";
             const j = await (await fetch(`${G}/${it.id}`, { method: "POST", body: new URLSearchParams({ status: st, access_token: tok }) })).json();
             if (j.error) throw new Error(j.error.error_user_msg || j.error.message); r.ok = true; r.name = o.name;
