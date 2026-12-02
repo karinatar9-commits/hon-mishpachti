@@ -530,7 +530,8 @@ Deno.serve(async (req) => {
         // several primary texts / headlines on one ad, so Meta picks the best mix (Avinoam's rule, 26.11.2026)
         const feed = (Array.isArray(b.texts) && b.texts.length > 1) || (Array.isArray(b.headlines) && b.headlines.length > 1)
           ? { bodies: (b.texts || [b.text]).slice(0, 5).map((t: string) => ({ text: String(t) })), titles: (b.headlines || [b.headline]).slice(0, 5).map((t: string) => ({ text: String(t) })),
-              call_to_actions: [{ type: "WHATSAPP_MESSAGE", value: { app_destination: "WHATSAPP" } }], additional_data: { is_click_to_message: true }, optimization_type: "DEGREES_OF_FREEDOM" } : undefined;
+              call_to_actions: [{ type: "WHATSAPP_MESSAGE", value: { app_destination: "WHATSAPP" } }, ...(b.ig_direct_userid ? [{ type: "INSTAGRAM_MESSAGE", value: { link: "https://www.instagram.com/", app_link: `instagram://direct?userid=${b.ig_direct_userid}`, app_destination: "INSTAGRAM_DIRECT" } }] : [])],
+              additional_data: { is_click_to_message: true }, optimization_type: b.ig_direct_userid ? "DOF_MESSAGING_DESTINATION" : "DEGREES_OF_FREEDOM" } : undefined; // ig_direct_userid: ad set that sends to WhatsApp + Instagram Direct (Avinoam's)
         const welcome = b.greeting ? { type: "VISUAL_EDITOR", version: 2, landing_screen_type: "welcome_message", media_type: "text",
           text_format: { customer_action_type: "autofill_message", message: { text: String(b.greeting).slice(0, 600), autofill_message: { content: String(b.prefill || "").slice(0, 300) } } } } : undefined;
         const makeCreative = async (act: string) => {
