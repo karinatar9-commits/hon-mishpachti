@@ -683,11 +683,11 @@ Deno.serve(async (req) => {
         return json(out);
       }
       if (body.mode === "ads_budget") {
-        // תקציב יומי לסדרות הפעילות של קמפיין Glow OS בלבד (בשקלים, 20–150)
+        // תקציב יומי לסדרות הפעילות של קמפיין Glow OS בלבד (בשקלים, 10–150)
         const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
         const name = String(body.campaign || ""); const ils = Math.round(Number(body.daily_ils));
         if (!name.startsWith("Glow OS")) return json({ error: "only Glow OS campaigns" }, 400);
-        if (!(ils >= 20 && ils <= 150)) return json({ error: "daily_ils must be 20-150" }, 400);
+        if (!(ils >= 10 && ils <= 150)) return json({ error: "daily_ils must be 10-150" }, 400);
         const sets = ((await graph(`${GLOW.act}/adsets?fields=name,campaign{name},effective_status,daily_budget&limit=50`, tok)).data || []).filter((a: any) => a.campaign?.name === name && a.effective_status === "ACTIVE");
         const out: any = { at: now(), campaign: name, daily_ils: ils, sets: [] };
         for (const a of sets) {
