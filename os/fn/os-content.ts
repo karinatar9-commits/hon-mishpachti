@@ -682,6 +682,19 @@ Deno.serve(async (req) => {
         await db.from("os_settings").upsert({ key: "glow_adset_tune", value: out, updated_at: now() });
         return json(out);
       }
+      // Copy the full targeting (audience, locations, placements) of a proven ad set onto a Glow OS ad set. Approved by Karin 3.12.2026.
+      if (body.mode === "ads_copy_targeting") {
+        const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
+        const src = await graph(`${String(body.from_adset)}?fields=name,targeting`, tok);
+        const dst = await graph(`${String(body.to_adset)}?fields=name,targeting,campaign{name}`, tok);
+        if (!String(dst.campaign?.name || "").startsWith("Glow OS")) return json({ error: "target must be in a Glow OS campaign" }, 400);
+        const t = JSON.parse(JSON.stringify(src.targeting || {}));
+        if (body.age_min) t.age_min = Number(body.age_min); if (body.age_max) t.age_max = Number(body.age_max);
+        const out: any = { at: now(), from: src.name, to: dst.name, before: dst.targeting, after: t };
+        if (!body.dry) { const f = new URLSearchParams(); f.set("targeting", JSON.stringify(t)); f.set("access_token", tok); const j = await (await fetch(`${G}/${body.to_adset}`, { method: "POST", body: f })).json(); if (j.error) out.error = j.error.error_user_msg || j.error.message; else out.updated = true; }
+        await db.from("os_settings").upsert({ key: "glow_copy_targeting", value: out, updated_at: now() });
+        return json(out);
+      }
       if (body.mode === "ads_budget") {
         // תקציב יומי לסדרות הפעילות של קמפיין Glow OS בלבד (בשקלים, 10–150)
         const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
