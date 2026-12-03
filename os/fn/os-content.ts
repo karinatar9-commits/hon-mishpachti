@@ -690,6 +690,7 @@ Deno.serve(async (req) => {
         if (!String(dst.campaign?.name || "").startsWith("Glow OS")) return json({ error: "target must be in a Glow OS campaign" }, 400);
         const t = JSON.parse(JSON.stringify(src.targeting || {}));
         if (body.age_min) t.age_min = Number(body.age_min); if (body.age_max) t.age_max = Number(body.age_max);
+        if (Array.isArray(t.instagram_positions)) t.instagram_positions = t.instagram_positions.filter((p: string) => p !== "explore"); // retired by Meta
         const out: any = { at: now(), from: src.name, to: dst.name, before: dst.targeting, after: t };
         if (!body.dry) { const f = new URLSearchParams(); f.set("targeting", JSON.stringify(t)); f.set("access_token", tok); const j = await (await fetch(`${G}/${body.to_adset}`, { method: "POST", body: f })).json(); if (j.error) out.error = j.error.error_user_msg || j.error.message; else out.updated = true; }
         await db.from("os_settings").upsert({ key: "glow_copy_targeting", value: out, updated_at: now() });
