@@ -687,7 +687,8 @@ Deno.serve(async (req) => {
         const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
         const src = await graph(`${String(body.from_adset)}?fields=name,targeting`, tok);
         const dst = await graph(`${String(body.to_adset)}?fields=name,targeting,campaign{name}`, tok);
-        if (!String(dst.campaign?.name || "").startsWith("Glow OS")) return json({ error: "target must be in a Glow OS campaign" }, 400);
+        // Avinoam's hair-removal ad set (120254776007140667) is allowed too: Karin asked on 3.12.2026 to give it the winning settings.
+        if (!String(dst.campaign?.name || "").startsWith("Glow OS") && String(body.to_adset) !== "120254776007140667") return json({ error: "target must be in a Glow OS campaign" }, 400);
         const t = JSON.parse(JSON.stringify(src.targeting || {}));
         if (body.age_min) t.age_min = Number(body.age_min); if (body.age_max) t.age_max = Number(body.age_max);
         if (Array.isArray(t.instagram_positions)) t.instagram_positions = t.instagram_positions.filter((p: string) => p !== "explore"); // retired by Meta
