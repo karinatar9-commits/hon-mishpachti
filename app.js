@@ -15,7 +15,8 @@ const CATS = [
   { k: 'crypto', name: 'קריפטו', short: '₿', color: '#4BE3B8' },
   { k: 'invest', name: 'חשבון השקעות', short: 'השק', color: '#5FD0F5' },
   { k: 'securities', name: 'ני״ע', short: 'ני״ע', color: '#C29BFF' },
-  { k: 'metals', name: 'זהב וכסף', short: 'Au', color: '#E9C46A' }
+  { k: 'metals', name: 'זהב וכסף', short: 'Au', color: '#E9C46A' },
+  { k: 'receivable', name: 'חייבים', short: 'חוב', color: '#F29FC5' }
 ];
 const CAT = Object.fromEntries(CATS.map((c) => [c.k, c]));
 const LEVEL = {
