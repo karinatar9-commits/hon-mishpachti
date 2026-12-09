@@ -303,6 +303,41 @@ async function calBusyList(S: any, who: string, days = 45) {
   } catch (_) { return { ok: false, connected: true, busy: [] }; }
 }
 
+// An employee's appointment is copied into Rinat's calendar too, titled with the employee's name. The copy is marked
+// "free" in Google, so it never blocks Rinat's own time; it moves and disappears with the appointment.
+async function mirrorCreate(S: any, b: any) {
+  if (!b || (b.staff || "rinat") === "rinat" || b.gcal_mirror_id || !(await calSource("rinat"))) return;
+  try {
+    const { data: P } = await db.from("glow_staff").select("name").eq("id", b.staff).maybeSingle();
+    const who = P?.name || b.staff;
+    const ev: any = await gcal(S.calendar_id, "events", { method: "POST", body: JSON.stringify({
+      summary: `${who}: ${b.name} ${b.phone} - ${b.service_name}`,
+      description: `תור של ${who} שנקבע בזימון התורים.\nלקוחה: ${b.name}\nטלפון: ${b.phone}\nטיפול: ${b.service_name} (${b.duration_min} דק׳)\n\nהעתק בלבד: לא חוסם את הזמן שלך. הזזה וביטול — דרך האפליקציה.`,
+      start: { dateTime: new Date(b.starts_at).toISOString(), timeZone: TZ }, end: { dateTime: new Date(b.ends_at).toISOString(), timeZone: TZ },
+      transparency: "transparent", colorId: EVENT_COLOR[b.staff] || "10",
+      extendedProperties: { private: { glow_mirror: b.id } }, reminders: { useDefault: false, overrides: [] } }) }, "rinat");
+    await db.from("glow_bookings").update({ gcal_mirror_id: ev.id }).eq("id", b.id);
+  } catch (err) { console.error("mirror create failed", (err as Error).message); }
+}
+async function mirrorDelete(S: any, b: any) {
+  if (!b?.gcal_mirror_id) return;
+  try { await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_mirror_id)}`, { method: "DELETE" }, "rinat"); } catch (_) { /* already gone */ }
+  await db.from("glow_bookings").update({ gcal_mirror_id: null }).eq("id", b.id);
+}
+async function mirrorMove(S: any, b: any, s: number, e: number) {
+  if (!b?.gcal_mirror_id) return;
+  try { await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_mirror_id)}`, { method: "PATCH", body: JSON.stringify({ start: { dateTime: new Date(s).toISOString(), timeZone: TZ }, end: { dateTime: new Date(e).toISOString(), timeZone: TZ } }) }, "rinat"); } catch (_) { /* recreated by the cron if missing */ }
+}
+// cron: copies that are missing (older appointments, or Rinat connected later) are created; copies of cancelled ones removed
+async function mirrorSync(S: any) {
+  const now = new Date().toISOString(); let made = 0, removed = 0;
+  const { data: gone } = await db.from("glow_bookings").select("id,gcal_mirror_id").neq("status", "confirmed").not("gcal_mirror_id", "is", null).limit(30);
+  for (const b of gone || []) { await mirrorDelete(S, b); removed++; }
+  const { data: miss } = await db.from("glow_bookings").select("id,name,phone,service_name,duration_min,starts_at,ends_at,staff,gcal_mirror_id").eq("status", "confirmed").neq("staff", "rinat").is("gcal_mirror_id", null).gt("ends_at", now).order("starts_at").limit(20);
+  for (const b of miss || []) { await mirrorCreate(S, b); made++; }
+  return { made, removed };
+}
+
 // Every few minutes (from the cron): an appointment whose event was deleted from that person's Google calendar is
 // cancelled here too, so its time is free again; an event that was moved moves the appointment. Rinat (and the
 // employee, for her own) gets a notification.
@@ -310,7 +345,7 @@ async function syncCalendars(S: any) {
   const now = Date.now(), out: any = {};
   for (const P of await loadPeople(S)) {
     if (!(await calSource(P.id))) continue;
-    const { data: rows } = await db.from("glow_bookings").select("id,name,service_name,starts_at,ends_at,gcal_event_id").eq("status", "confirmed").eq("staff", P.id).not("gcal_event_id", "is", null).gt("ends_at", new Date(now).toISOString()).order("starts_at").limit(300);
+    const { data: rows } = await db.from("glow_bookings").select("id,name,service_name,starts_at,ends_at,gcal_event_id,gcal_mirror_id").eq("status", "confirmed").eq("staff", P.id).not("gcal_event_id", "is", null).gt("ends_at", new Date(now).toISOString()).order("starts_at").limit(300);
     if (!rows?.length) continue;
     let cal: Awaited<ReturnType<typeof calendarBusy>>;
     try { cal = await calendarBusy(S.calendar_id, now - 3600_000, Date.parse(rows[rows.length - 1].ends_at) + 86400_000, P.id); } catch (_) { out[P.id] = "calendar_error"; continue; }
@@ -321,12 +356,14 @@ async function syncCalendars(S: any) {
         const { data: done } = await db.from("glow_bookings").update({ status: "cancelled", cancelled_by: "calendar", updated_at: new Date().toISOString() }).eq("id", r.id).eq("status", "confirmed").select("id");
         if (done?.length) {
           cancelled++;
+          await mirrorDelete(S, r);
           const when = whenText(s);
           await notifyRinat(S, `בוטל ביומן: ${r.name} · ${when}`, `התור של ${r.name} (${r.service_name}, ${when}) נמחק מהיומן${P.id !== "rinat" ? " של " + P.name : ""}, ולכן בוטל גם בזימון התורים. השעה פנויה שוב לקביעה.`, `🗓 בוטל ביומן: ${r.name}`, `${r.service_name} · ${when} · השעה פנויה שוב`);
           if (P.id !== "rinat") await notifyStaff(P.id, `🗓 בוטל: ${r.name}`, `${r.service_name} · ${when} · השעה פנויה שוב`);
         }
       } else if (ev.s !== s || ev.e !== e) {
         moved++;
+        await mirrorMove(S, r, ev.s, ev.e);
         await db.from("glow_bookings").update({ starts_at: new Date(ev.s).toISOString(), ends_at: new Date(ev.e).toISOString(), busy: `[${new Date(ev.s).toISOString()},${new Date(ev.e + S.buffer_min * 60000).toISOString()})`, updated_at: new Date().toISOString() }).eq("id", r.id).then(() => {}, () => {});
       }
     }
@@ -342,7 +379,7 @@ async function syncCalendars(S: any) {
 async function moveBooking(S: any, id: string, start: string, force: boolean, by: string, onlyStaff = "") {
   if (!/^[0-9a-f-]{36}$/.test(id)) return { error: "not_found", status: 404 };
   const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})$/.exec(String(start || "")); if (!m || !isDate(m[1])) return { error: "bad_time", status: 400 };
-  const { data: b } = await db.from("glow_bookings").select("id,name,phone,service_name,duration_min,starts_at,ends_at,staff,gcal_event_id,status,cancel_token").eq("id", id).maybeSingle();
+  const { data: b } = await db.from("glow_bookings").select("id,name,phone,service_name,duration_min,starts_at,ends_at,staff,gcal_event_id,gcal_mirror_id,status,cancel_token").eq("id", id).maybeSingle();
   if (!b || b.status !== "confirmed") return { error: "not_found", status: 404 };
   if (onlyStaff && b.staff !== onlyStaff) return { error: "forbidden", status: 403 };
   const s = toUtc(m[1], hm(m[2])), e = s + b.duration_min * 60000;
@@ -357,6 +394,7 @@ async function moveBooking(S: any, id: string, start: string, force: boolean, by
   const { error } = await db.from("glow_bookings").update({ starts_at: new Date(s).toISOString(), ends_at: new Date(e).toISOString(), busy: `[${new Date(s).toISOString()},${new Date(e + S.buffer_min * 60000).toISOString()})`, reminders: {}, attend_confirmed_at: null, updated_at: new Date().toISOString() }).eq("id", id).eq("status", "confirmed");
   if (error) return { error: String(error.code) === "23P01" ? "taken" : "server", status: 409 };
   let calendar = false;
+  await mirrorMove(S, b, s, e);
   if (b.gcal_event_id) { try { await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_event_id)}`, { method: "PATCH", body: JSON.stringify({ start: { dateTime: new Date(s).toISOString(), timeZone: TZ }, end: { dateTime: new Date(e).toISOString(), timeZone: TZ } }) }, b.staff); calendar = true; } catch (err) { console.error("calendar move failed", (err as Error).message); } }
   const was = whenText(Date.parse(b.starts_at)), now = whenText(s);
   await db.from("glow_book_log").insert({ kind: "move:" + id + ":" + by });
@@ -590,7 +628,7 @@ Deno.serve(async (req) => {
       const when = whenText(s);
       const withTxt = multi ? ` · אצל ${P.name}` : "";
       Object.assign(notify, await notifyRinat(S, `תור חדש: ${name} · ${svc.name} · ${when}${withTxt}`, `נקבע תור חדש דרך זימון התורים 🗓\n\n${name}\n${svc.name} (${svc.min} דק׳)${multi ? `\nאצל: ${P.name}` : ""}\n${when}\nטלפון: ${phone}${depText}${staffId === "rinat" ? "\n\nהתור כבר ביומן שלך." : ""}`, `🗓 תור חדש: ${name}${withTxt}`, `${svc.name} · ${when}${deposit ? ` · מקדמה ${deposit.amount} ₪ — לבדוק` : ""}`));
-      if (staffId !== "rinat") notify.staff = await notifyStaff(staffId, `🗓 תור חדש: ${name}`, `${svc.name} · ${when}`);
+      if (staffId !== "rinat") { notify.staff = await notifyStaff(staffId, `🗓 תור חדש: ${name}`, `${svc.name} · ${when}`); await mirrorCreate(S, { id: row.id, name, phone, service_name: svc.name, duration_min: svc.min, starts_at: new Date(s).toISOString(), ends_at: new Date(e).toISOString(), staff: staffId }); }
       await db.from("glow_bookings").update({ gcal_event_id, notify }).eq("id", row.id);
       return json({ ok: true, booking: { service: svc.name, min: svc.min, start: new Date(s).toISOString(), end: new Date(e).toISOString(), when, name, token: cancel_token, wa_sent: !!notify.client_wa, deposit, with: multi ? P.name : "" } });
     }
@@ -619,7 +657,7 @@ Deno.serve(async (req) => {
       if (await tooMany("token", ipHash, 40)) return json({ error: "rate" }, 429);
       await logHit("token", ipHash);
       const token = String(body.token || ""); if (!/^[a-f0-9]{64}$/.test(token)) return json({ error: "not_found" }, 404);
-      const { data: b } = await db.from("glow_bookings").select("id,service_name,duration_min,starts_at,ends_at,name,phone,status,gcal_event_id,deposit,attend_confirmed_at,staff").eq("cancel_token", token).maybeSingle();
+      const { data: b } = await db.from("glow_bookings").select("id,service_name,duration_min,starts_at,ends_at,name,phone,status,gcal_event_id,gcal_mirror_id,deposit,attend_confirmed_at,staff").eq("cancel_token", token).maybeSingle();
       if (!b) return json({ error: "not_found" }, 404);
       const s = Date.parse(b.starts_at);
       const can = b.status === "confirmed" && s - Date.now() >= S.cancel_hours * 3600_000;
@@ -637,6 +675,7 @@ Deno.serve(async (req) => {
       const { data: upd } = await db.from("glow_bookings").update({ status: "cancelled", cancelled_by: "client", updated_at: new Date().toISOString() }).eq("id", b.id).eq("status", "confirmed").select("id");
       if (!upd?.length) return json({ error: "already" }, 409);
       if (b.gcal_event_id) { try { await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_event_id)}`, { method: "DELETE" }, b.staff || "rinat"); } catch (err) { console.error("calendar delete failed", (err as Error).message); } }
+      await mirrorDelete(S, b);
       await notifyStaff(b.staff, `❌ ${b.name} ביטלה`, `${b.service_name} · ${view.when}`);
       await notifyRinat(S, `תור בוטל: ${b.name} · ${b.service_name} · ${view.when}`, `${b.name} ביטלה את התור שלה ❌\n\n${b.service_name}\n${view.when}\nטלפון: ${b.phone}\n\nהתור הוסר מהיומן והשעה חזרה להיות פנויה.`, `❌ ${b.name} ביטלה`, `${b.service_name} · ${view.when}`);
       return json({ ok: true, booking: { ...view, status: "cancelled", can_cancel: false } });
@@ -649,6 +688,7 @@ Deno.serve(async (req) => {
       if (!ck || !cs?.value?.k || ck !== cs.value.k) return json({ error: "forbidden" }, 403);
       const now = Date.now(), nowL = local(now), today = nowL.date;
       const synced = await syncCalendars(S);
+      const mirrors = await mirrorSync(S);
       const lead = S.cancel_hours + 24, cutMs = S.cancel_hours * 3600_000;
       const dayWord = (d: string) => d === today ? "היום" : d === addDays(today, 1) ? "מחר" : d === addDays(today, 2) ? "מחרתיים" : "ביום " + DAYS[weekday(d)];
       const { data: rows } = await db.from("glow_bookings").select("id,service_name,starts_at,name,phone,status,reminders,attend_confirmed_at,cancel_token,created_at,deposit,push")
@@ -714,7 +754,7 @@ Deno.serve(async (req) => {
           }
         }
       }
-      return json({ ok: true, synced, sent, digest, evening });
+      return json({ ok: true, synced, mirrors, sent, digest, evening });
     }
 
     // ---- WhatsApp bot ----
@@ -903,9 +943,10 @@ Deno.serve(async (req) => {
       const { data: cur } = await db.from("glow_bookings").select("starts_at,deposit,staff,name,service_name").eq("id", String(body.id)).maybeSingle();
       const late = !!cur && Date.parse(cur.starts_at) - Date.now() < S.cancel_hours * 3600_000;
       const dep = cur?.deposit ? { ...cur.deposit, kept: late } : null;
-      const { data: b } = await db.from("glow_bookings").update({ status: "cancelled", cancelled_by: "rinat", deposit: dep, updated_at: new Date().toISOString() }).eq("id", String(body.id || "")).eq("status", "confirmed").select("gcal_event_id").maybeSingle();
+      const { data: b } = await db.from("glow_bookings").update({ status: "cancelled", cancelled_by: "rinat", deposit: dep, updated_at: new Date().toISOString() }).eq("id", String(body.id || "")).eq("status", "confirmed").select("gcal_event_id,gcal_mirror_id").maybeSingle();
       if (!b) return json({ error: "not_found" }, 404);
       if (b.gcal_event_id) { try { await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_event_id)}`, { method: "DELETE" }, cur?.staff || "rinat"); } catch (_) { /* already gone */ } }
+      await mirrorDelete(S, { id: String(body.id), gcal_mirror_id: (b as any).gcal_mirror_id });
       if (cur?.staff && cur.staff !== "rinat") await notifyStaff(cur.staff, `❌ תור בוטל: ${cur.name}`, `${cur.service_name} · ${whenText(Date.parse(cur.starts_at))}`);
       return json({ ok: true });
     }
