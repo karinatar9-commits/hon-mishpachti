@@ -14,6 +14,7 @@
 // the WhatsApp bot. Clients opt in on the booking page; Rinat opts in inside her management app.
 //   POST {mode:'subscribe', token, sub}       → a client's phone subscribes to reminders for her appointment
 //   POST {mode:'admin_push', sub}             → Rinat's phone subscribes to new-booking / cancel / confirm alerts
+//   POST {mode:'admin_move', id, start:'YYYY-MM-DDTHH:MM', force?} → move an appointment (also staff_move for her own)
 //   POST {mode:'admin_reminded', id, kind}    → Rinat sent a reminder from her own WhatsApp (r24|morning)
 // Reminders from Rinat's own phone: every morning her app gets one notification "X reminders to send", and the
 // management app lists them with a WhatsApp button that opens her WhatsApp with the message ready (no Green API).
@@ -332,6 +333,36 @@ async function syncCalendars(S: any) {
     out[P.id] = { checked: rows.length, cancelled, moved };
   }
   return out;
+}
+
+// Move an appointment to another date/time (Rinat for any appointment, an employee for her own). The person moving it
+// decides, so working hours don't limit it; another appointment of the same person at that time does (database rule),
+// and so does an event in her Google calendar unless she confirms (force). Her calendar event moves with it, and the
+// reminders start over for the new time.
+async function moveBooking(S: any, id: string, start: string, force: boolean, by: string, onlyStaff = "") {
+  if (!/^[0-9a-f-]{36}$/.test(id)) return { error: "not_found", status: 404 };
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})$/.exec(String(start || "")); if (!m || !isDate(m[1])) return { error: "bad_time", status: 400 };
+  const { data: b } = await db.from("glow_bookings").select("id,name,phone,service_name,duration_min,starts_at,ends_at,staff,gcal_event_id,status,cancel_token").eq("id", id).maybeSingle();
+  if (!b || b.status !== "confirmed") return { error: "not_found", status: 404 };
+  if (onlyStaff && b.staff !== onlyStaff) return { error: "forbidden", status: 403 };
+  const s = toUtc(m[1], hm(m[2])), e = s + b.duration_min * 60000;
+  if (s < Date.now() - 5 * 60000) return { error: "past", status: 400 };
+  if (!force && await calSource(b.staff)) {
+    try {
+      const c = await calendarBusy(S.calendar_id, s - 86400_000, e + 86400_000, b.staff);
+      const clash = c.busy.find((x) => x.id !== b.gcal_event_id && x.s < e && x.e > s);
+      if (clash) return { error: "busy", status: 409, clash: { from: minStr(local(clash.s).min), to: minStr(local(clash.e).min), title: clash.t || "" } };
+    } catch (_) { /* calendar unreachable: the database rule still prevents double booking */ }
+  }
+  const { error } = await db.from("glow_bookings").update({ starts_at: new Date(s).toISOString(), ends_at: new Date(e).toISOString(), busy: `[${new Date(s).toISOString()},${new Date(e + S.buffer_min * 60000).toISOString()})`, reminders: {}, attend_confirmed_at: null, updated_at: new Date().toISOString() }).eq("id", id).eq("status", "confirmed");
+  if (error) return { error: String(error.code) === "23P01" ? "taken" : "server", status: 409 };
+  let calendar = false;
+  if (b.gcal_event_id) { try { await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_event_id)}`, { method: "PATCH", body: JSON.stringify({ start: { dateTime: new Date(s).toISOString(), timeZone: TZ }, end: { dateTime: new Date(e).toISOString(), timeZone: TZ } }) }, b.staff); calendar = true; } catch (err) { console.error("calendar move failed", (err as Error).message); } }
+  const was = whenText(Date.parse(b.starts_at)), now = whenText(s);
+  await db.from("glow_book_log").insert({ kind: "move:" + id + ":" + by });
+  if (by !== "rinat") await notifyRinat(S, `תור הוזז: ${b.name} · ${now}`, `${b.name} (${b.service_name}) הוזז מ${was} ל${now}.`, `🔁 תור הוזז: ${b.name}`, `${b.service_name} · ${now} (במקום ${was})`);
+  else if (b.staff !== "rinat") await notifyStaff(b.staff, `🔁 תור הוזז: ${b.name}`, `${b.service_name} · ${now} (במקום ${was})`);
+  return { ok: true, calendar, when: now, was, name: b.name, phone: b.phone, service: b.service_name, link: `${PAGE}?c=${b.cancel_token}` };
 }
 
 // ---------- availability ----------
@@ -655,7 +686,7 @@ Deno.serve(async (req) => {
           await db.from("glow_book_log").insert({ kind: tag });
           const { data: due } = await db.from("glow_bookings").select("starts_at,reminders").eq("status", "confirmed")
             .gte("starts_at", new Date(now).toISOString()).lt("starts_at", new Date(toUtc(addDays(today, Math.round(lead / 24) + 1), 0)).toISOString());
-          const n = (due || []).filter((b: any) => { const d = local(Date.parse(b.starts_at)).date; return (d === today && !b.reminders?.morning_wa) || (d === addDays(today, Math.round(lead / 24)) && !b.reminders?.r24_wa); }).length;
+          const n = (due || []).filter((b: any) => { const d = local(Date.parse(b.starts_at)).date; return (d === today && !b.reminders?.morning_wa) || (d === addDays(today, 1) && !b.reminders?.r24_wa); }).length;
           if (n) digest = await notifyRinat(S, `${n} תזכורות לשלוח היום`, `יש ${n} לקוחות לשלוח להן תזכורת בווצאפ (להיום ולתורים של עוד יומיים). באפליקציה: לשונית "תורים" ← "תזכורות לשלוח".`, `📲 ${n} תזכורות לשלוח`, "לחצי כדי לשלוח מהווצאפ שלך בלחיצה לכל לקוחה");
         }
       }
@@ -727,6 +758,10 @@ Deno.serve(async (req) => {
         return json({ me: { id: me.id, name: me.name, value: sanitizeAvail(me.value || {}, {}) }, calendar, vapid, gbusy: { [me.id]: gb.busy }, push_count: Array.isArray(me.push) ? me.push.length : 0, business: S.business,
           staff: people.map((p) => ({ id: p.id, name: p.name, hours: p.hours, dates: p.dates || {}, dates_only: !!p.dates_only, weekly: p.weekly || [], blocks: (p.blocks || []).map((b: any) => ({ ...b, note: p.id === me.id ? b.note : "" })) })), services: (S.services || []).filter((x: Svc) => (x.staff || ["rinat"]).includes(me.id)).map((x: Svc) => x.name),
           bookings: (rows || []).map((b: any) => ({ ...b, phone: b.staff === me.id ? b.phone : "" })) });
+      }
+      if (mode === "staff_move") {
+        const r: any = await moveBooking(S, String(body.id || ""), String(body.start || ""), body.force === true, me.id, me.id);
+        return json(r, r.status || 200);
       }
       if (mode === "staff_save") {
         const value = sanitizeAvail(body.value || {}, me.value || {});
@@ -858,6 +893,10 @@ Deno.serve(async (req) => {
       if (!b?.deposit) return json({ error: "not_found" }, 404);
       await db.from("glow_bookings").update({ deposit: { ...b.deposit, status: st, checked_at: new Date().toISOString() }, updated_at: new Date().toISOString() }).eq("id", id);
       return json({ ok: true });
+    }
+    if (mode === "admin_move") {
+      const r: any = await moveBooking(S, String(body.id || ""), String(body.start || ""), body.force === true, "rinat");
+      return json(r, r.status || 200);
     }
     if (mode === "admin_cancel") {
       if (!/^[0-9a-f-]{36}$/.test(String(body.id || ""))) return json({ error: "not_found" }, 404);
