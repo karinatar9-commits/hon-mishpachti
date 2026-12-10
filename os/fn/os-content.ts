@@ -692,6 +692,14 @@ Deno.serve(async (req) => {
         const t = JSON.parse(JSON.stringify(src.targeting || {}));
         if (body.age_min) t.age_min = Number(body.age_min); if (body.age_max) t.age_max = Number(body.age_max);
         if (Array.isArray(t.instagram_positions)) t.instagram_positions = t.instagram_positions.filter((p: string) => p !== "explore"); // retired by Meta
+        // Optional placement focus (Karin, 10.12.2026): e.g. {"facebook":["feed","story"],"instagram":["stream","story","reels"]}
+        if (body.positions && typeof body.positions === "object") {
+          const p = body.positions as Record<string, string[]>;
+          t.publisher_platforms = Object.keys(p);
+          delete t.facebook_positions; delete t.instagram_positions; delete t.whatsapp_positions; delete t.audience_network_positions; delete t.messenger_positions; delete t.threads_positions;
+          if (p.facebook) t.facebook_positions = p.facebook; if (p.instagram) t.instagram_positions = p.instagram;
+          if (p.whatsapp) t.whatsapp_positions = p.whatsapp;
+        }
         const out: any = { at: now(), from: src.name, to: dst.name, before: dst.targeting, after: t };
         if (!body.dry) { const f = new URLSearchParams(); f.set("targeting", JSON.stringify(t)); f.set("access_token", tok); const j = await (await fetch(`${G}/${body.to_adset}`, { method: "POST", body: f })).json(); if (j.error) out.error = j.error.error_user_msg || j.error.message; else out.updated = true; }
         await db.from("os_settings").upsert({ key: "glow_copy_targeting", value: out, updated_at: now() });
