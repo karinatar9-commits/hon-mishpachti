@@ -521,12 +521,13 @@ Deno.serve(async (req) => {
       if (body.mode === "ads_find") {
         const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
         const q = String(body.q || ""); const found: any[] = [];
-        let url = `${GLOW.act}/ads?fields=id,name,effective_status,adset{id,name},campaign{name},creative{id,video_id,body,title,object_story_spec,asset_feed_spec}&limit=100`;
-        for (let i = 0; i < 6 && url; i++) {
-          const r = await graph(url, tok);
+        let after = "";
+        for (let i = 0; i < 8; i++) {
+          const r = await graph(`${GLOW.act}/ads?fields=id,name,effective_status,adset_id,creative&limit=100${after ? `&after=${after}` : ""}`, tok);
           for (const a of r.data || []) if (String(a.name || "").includes(q)) found.push(a);
-          url = r.paging?.next ? r.paging.next.replace(`${G}/`, "").replace(/([?&])access_token=[^&]*&?/, "$1") : "";
+          after = r.paging?.cursors?.after && r.paging?.next ? r.paging.cursors.after : ""; if (!after) break;
         }
+        for (const a of found) { try { a.creative = await graph(`${a.creative?.id}?fields=video_id,body,title,object_story_spec,asset_feed_spec,thumbnail_url`, tok); } catch (e) { a.creative_error = String((e as Error).message).slice(0, 200); } }
         await db.from("os_settings").upsert({ key: "glow_ads_find", value: { at: now(), q, found }, updated_at: now() });
         return json({ q, count: found.length });
       }
