@@ -723,7 +723,8 @@ Deno.serve(async (req) => {
         // תקציב יומי לסדרות הפעילות של קמפיין Glow OS בלבד (בשקלים, 10–150)
         const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
         const name = String(body.campaign || ""); const ils = Math.round(Number(body.daily_ils));
-        if (!name.startsWith("Glow OS")) return json({ error: "only Glow OS campaigns" }, 400);
+        // Avinoam's hair-removal campaign is allowed too: Karin took it over and asked on 10.12.2026 to set it to 100 ₪/day.
+        if (!name.startsWith("Glow OS") && name !== "קמפיין מעורבות לידים וואצפ - הסרת שיער - 8.7.26") return json({ error: "only Glow OS campaigns" }, 400);
         if (!(ils >= 10 && ils <= 150)) return json({ error: "daily_ils must be 10-150" }, 400);
         const sets = ((await graph(`${GLOW.act}/adsets?fields=name,campaign{name},effective_status,daily_budget&limit=50`, tok)).data || []).filter((a: any) => a.campaign?.name === name && a.effective_status === "ACTIVE");
         const out: any = { at: now(), campaign: name, daily_ils: ils, sets: [] };
