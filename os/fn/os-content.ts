@@ -697,6 +697,22 @@ Deno.serve(async (req) => {
         return json(out);
       }
       // Copy the full targeting (audience, locations, placements) of a proven ad set onto a Glow OS ad set. Approved by Karin 3.12.2026.
+      // Limit one ad set to a radius around the clinic, keeping ages, placements and everything else (Karin, 10.12.2026:
+      // hair-removal ads were reaching Jerusalem and the south, where clients will not come from).
+      if (body.mode === "ads_set_geo") {
+        const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
+        const id = String(body.adset || ""); const km = Math.round(Number(body.radius_km));
+        if (!(km >= 5 && km <= 40)) return json({ error: "radius_km must be 5-40" }, 400);
+        const dst = await graph(`${id}?fields=name,targeting,campaign{name}`, tok);
+        if (!String(dst.campaign?.name || "").startsWith("Glow OS") && id !== "120254776007140667") return json({ error: "target must be in a Glow OS campaign" }, 400);
+        const t = JSON.parse(JSON.stringify(dst.targeting || {}));
+        t.geo_locations = { custom_locations: [{ latitude: Number(body.lat), longitude: Number(body.lng), radius: km, distance_unit: "kilometer" }], location_types: ["home", "recent"] };
+        if (Array.isArray(t.instagram_positions)) t.instagram_positions = t.instagram_positions.filter((p: string) => p !== "explore");
+        const out: any = { at: now(), adset: dst.name, before: dst.targeting?.geo_locations, after: t.geo_locations };
+        if (!body.dry) { const f = new URLSearchParams(); f.set("targeting", JSON.stringify(t)); f.set("access_token", tok); const j = await (await fetch(`${G}/${id}`, { method: "POST", body: f })).json(); if (j.error) out.error = j.error.error_user_msg || j.error.message; else out.updated = true; }
+        await db.from("os_settings").upsert({ key: "glow_set_geo", value: out, updated_at: now() });
+        return json(out);
+      }
       if (body.mode === "ads_copy_targeting") {
         const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
         const src = await graph(`${String(body.from_adset)}?fields=name,targeting`, tok);
