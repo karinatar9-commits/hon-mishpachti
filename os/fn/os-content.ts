@@ -517,6 +517,19 @@ Deno.serve(async (req) => {
       }
       // Build one campaign in Glow House's ad account, everything PAUSED (nothing is spent until Karin turns it on in Ads Manager).
       // The ad set is copied from the best ad set the account ever had, so WhatsApp destination, page and placements stay as they were.
+      // Read only: find ads by name (also paused/old ones) with their creative's video and texts, so a proven ad can be rebuilt (10.12.2026)
+      if (body.mode === "ads_find") {
+        const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
+        const q = String(body.q || ""); const found: any[] = [];
+        let url = `${GLOW.act}/ads?fields=id,name,effective_status,adset{id,name},campaign{name},creative{id,video_id,body,title,object_story_spec,asset_feed_spec}&limit=100`;
+        for (let i = 0; i < 6 && url; i++) {
+          const r = await graph(url, tok);
+          for (const a of r.data || []) if (String(a.name || "").includes(q)) found.push(a);
+          url = r.paging?.next ? r.paging.next.replace(`${G}/`, "").replace(/([?&])access_token=[^&]*&?/, "$1") : "";
+        }
+        await db.from("os_settings").upsert({ key: "glow_ads_find", value: { at: now(), q, found }, updated_at: now() });
+        return json({ q, count: found.length });
+      }
       if (body.mode === "ads_build") {
         const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
         const b = body.spec || {}; const log: any[] = []; const out: any = { at: now(), log };
