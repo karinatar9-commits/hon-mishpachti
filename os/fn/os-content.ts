@@ -17,8 +17,8 @@ async function ownerEmail(): Promise<string> {
 const AKEY = Deno.env.get("ANTHROPIC_API_KEY") || "";
 const HF_KEY = Deno.env.get("HF_KEY") || "";            // "keyId:keySecret"
 const EL_KEY = Deno.env.get("ELEVEN_KEY") || "";       // ElevenLabs: narration in Karin's cloned voice
-const META = Deno.env.get("META_TOKEN") || "";
-const META_GLOW = Deno.env.get("META_TOKEN_GLOW") || "";
+const META = (Deno.env.get("META_TOKEN") || "").trim();
+const META_GLOW = (Deno.env.get("META_TOKEN_GLOW") || "").trim(); // trim: a stray newline in the secret breaks POST bodies (10.12.2026)
 const G = "https://graph.facebook.com/v23.0";
 const REPO = "karinatar9-commits/hon-mishpachti";
 const JWKS = createRemoteJWKSet(new URL("https://token.actions.githubusercontent.com/.well-known/jwks"));
