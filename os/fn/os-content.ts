@@ -735,6 +735,12 @@ Deno.serve(async (req) => {
         if (Array.isArray(body.locales)) t.locales = body.locales;
         for (const k of ["flexible_spec", "interests", "behaviors", "exclusions"]) delete t[k];
         if (Array.isArray(t.instagram_positions)) t.instagram_positions = t.instagram_positions.filter((p: string) => p !== "explore");
+        if (body.positions && typeof body.positions === "object") { // placement focus
+          const p = body.positions as Record<string, string[]>;
+          t.publisher_platforms = Object.keys(p);
+          for (const k of ["facebook_positions", "instagram_positions", "whatsapp_positions", "audience_network_positions", "messenger_positions", "threads_positions"]) delete t[k];
+          if (p.facebook) t.facebook_positions = p.facebook; if (p.instagram) t.instagram_positions = p.instagram;
+        }
         const found: any[] = [];
         if (Array.isArray(body.cities) && body.cities.length) {
           const cities: any[] = [];
