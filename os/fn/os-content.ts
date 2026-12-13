@@ -757,6 +757,25 @@ Deno.serve(async (req) => {
         await db.from("os_settings").upsert({ key: "glow_adset_setup", value: out, updated_at: now() });
         return json(out);
       }
+      // Make a new paused ad set with the same settings as an existing one (Meta's copy endpoint rejects the old 7-day attribution).
+      if (body.mode === "ads_clone_adset") {
+        const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
+        const name = String(body.name || ""); if (!name.startsWith("Glow OS")) return json({ error: "name must start with Glow OS" }, 400);
+        const src = await graph(`${String(body.from_adset)}?fields=name,daily_budget,targeting,optimization_goal,billing_event,bid_strategy,destination_type,promoted_object,campaign_id`, tok);
+        const t = JSON.parse(JSON.stringify(src.targeting || {}));
+        if (Array.isArray(t.instagram_positions)) t.instagram_positions = t.instagram_positions.filter((p: string) => p !== "explore");
+        const f = new URLSearchParams();
+        const set = (k: string, v: unknown) => { if (v !== undefined && v !== null) f.set(k, typeof v === "string" ? v : JSON.stringify(v)); };
+        set("name", name); set("campaign_id", String(src.campaign_id)); set("status", "PAUSED"); set("daily_budget", String(src.daily_budget));
+        set("targeting", t); set("optimization_goal", src.optimization_goal); set("billing_event", src.billing_event); set("bid_strategy", src.bid_strategy);
+        set("destination_type", src.destination_type); set("promoted_object", { page_id: src.promoted_object?.page_id }); set("attribution_spec", [{ event_type: "CLICK_THROUGH", window_days: 1 }]);
+        f.set("access_token", tok);
+        const j = await (await fetch(`${G}/${GLOW.act}/adsets`, { method: "POST", body: f })).json();
+        const out: any = { at: now(), from: src.name, adset_id: j.id || null };
+        if (j.error) out.error = j.error.error_user_msg || j.error.message;
+        await db.from("os_settings").upsert({ key: "glow_clone_adset", value: out, updated_at: now() });
+        return json(out);
+      }
       // Copy one existing ad (paused) into a "Glow OS" ad set.
       if (body.mode === "ads_copy_ad") {
         const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
