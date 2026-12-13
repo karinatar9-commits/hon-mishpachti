@@ -667,9 +667,9 @@ Deno.serve(async (req) => {
         for (const it of (body.items || []).slice(0, 20)) {
           const r: any = { id: it.id, status: it.status };
           try {
-            const o = await graph(`${it.id}?fields=name,campaign{name}`, tok);
+            let o: any; try { o = await graph(`${it.id}?fields=name,campaign{name},adset{name}`, tok); } catch { o = await graph(`${it.id}?fields=name,campaign{name}`, tok); }
             const cname = o.campaign?.name || o.name || "";
-            if (!String(cname).startsWith("Glow OS") && !String(o.name || "").startsWith("Glow OS")) throw new Error("not a Glow OS object"); // our own ad inside an older campaign counts too
+            if (!String(cname).startsWith("Glow OS") && !String(o.name || "").startsWith("Glow OS") && !String(o.adset?.name || "").startsWith("Glow OS")) throw new Error("not a Glow OS object"); // our own ad or ad set inside an older campaign counts too
             const st = it.status === "ACTIVE" ? "ACTIVE" : "PAUSED";
             const j = await (await fetch(`${G}/${it.id}`, { method: "POST", body: new URLSearchParams({ status: st, access_token: tok }) })).json();
             if (j.error) throw new Error(j.error.error_user_msg || j.error.message); r.ok = true; r.name = o.name;
@@ -699,6 +699,80 @@ Deno.serve(async (req) => {
       // Copy the full targeting (audience, locations, placements) of a proven ad set onto a Glow OS ad set. Approved by Karin 3.12.2026.
       // Limit one ad set to a radius around the clinic, keeping ages, placements and everything else (Karin, 10.12.2026:
       // hair-removal ads were reaching Jerusalem and the south, where clients will not come from).
+      // ---- Glow House: copy Avinoam's April hair-removal ad set into a new one (Karin, 13.12.2026) ----
+      // Read one ad set with its ads (read only).
+      if (body.mode === "ads_adset_read") {
+        const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
+        const id = String(body.adset || "");
+        const a = await graph(`${id}?fields=name,status,effective_status,daily_budget,targeting,optimization_goal,billing_event,bid_strategy,destination_type,promoted_object,attribution_spec,campaign{id,name,status,effective_status,objective}`, tok);
+        const ads = (await graph(`${id}/ads?fields=id,name,status,effective_status,creative{id,name,body,title,video_id,image_url,object_story_spec,asset_feed_spec,page_welcome_message}&limit=50`, tok)).data || [];
+        const out = { at: now(), adset: { id, ...a }, ads };
+        await db.from("os_settings").upsert({ key: "glow_adset_read", value: out, updated_at: now() });
+        return json({ ok: true, ads: ads.length });
+      }
+      // Copy an ad set with its ads, paused, under a new "Glow OS" name.
+      if (body.mode === "ads_copy_adset") {
+        const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
+        const name = String(body.name || ""); if (!name.startsWith("Glow OS")) return json({ error: "name must start with Glow OS" }, 400);
+        const f = new URLSearchParams({ deep_copy: "true", status_option: "PAUSED", access_token: tok });
+        const j = await (await fetch(`${G}/${String(body.from_adset)}/copies`, { method: "POST", body: f })).json();
+        const out: any = { at: now(), from: body.from_adset, result: j };
+        const nid = j.copied_adset_id || j.ad_object_ids?.find((x: any) => x.ad_object_type === "ad_set")?.copied_id;
+        if (nid) { const r = await (await fetch(`${G}/${nid}`, { method: "POST", body: new URLSearchParams({ name, access_token: tok }) })).json(); out.adset_id = nid; out.renamed = !!r.success; out.rename_error = r.error?.message; }
+        else out.error = j.error?.error_user_msg || j.error?.message || "no copy id";
+        await db.from("os_settings").upsert({ key: "glow_copy_adset", value: out, updated_at: now() });
+        return json(out);
+      }
+      // Set ages, languages, cities and daily budget on one "Glow OS" ad set; drops interests. dry:true only shows the result.
+      if (body.mode === "ads_adset_setup") {
+        const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
+        const id = String(body.adset || "");
+        const a = await graph(`${id}?fields=name,targeting`, tok);
+        if (!String(a.name || "").startsWith("Glow OS")) return json({ error: "only Glow OS ad sets" }, 400);
+        const t = JSON.parse(JSON.stringify(a.targeting || {}));
+        if (body.age_min) t.age_min = Number(body.age_min); if (body.age_max) t.age_max = Number(body.age_max);
+        if (body.genders) t.genders = body.genders;
+        if (Array.isArray(body.locales)) t.locales = body.locales;
+        for (const k of ["flexible_spec", "interests", "behaviors", "exclusions"]) delete t[k];
+        if (t.targeting_automation) t.targeting_automation = { advantage_audience: 0 };
+        if (Array.isArray(t.instagram_positions)) t.instagram_positions = t.instagram_positions.filter((p: string) => p !== "explore");
+        const found: any[] = [];
+        if (Array.isArray(body.cities) && body.cities.length) {
+          const cities: any[] = [];
+          for (const c of body.cities) {
+            const g = await graph(`search?type=adgeolocation&location_types=["city"]&q=${encodeURIComponent(String(c))}&country_code=IL&limit=5`, tok);
+            const hit = (g.data || [])[0]; found.push({ q: c, hit: hit ? { key: hit.key, name: hit.name, region: hit.region } : null });
+            if (hit) cities.push({ key: hit.key });
+          }
+          if (cities.length) t.geo_locations = { cities, location_types: ["home", "recent"] };
+          delete t.excluded_geo_locations;
+        }
+        const out: any = { at: now(), adset: a.name, cities: found, after: t, daily_ils: body.daily_ils || null };
+        if (!body.dry) {
+          const f = new URLSearchParams(); f.set("targeting", JSON.stringify(t)); f.set("access_token", tok);
+          const ils = Math.round(Number(body.daily_ils)); if (ils >= 10 && ils <= 150) f.set("daily_budget", String(ils * 100));
+          const j = await (await fetch(`${G}/${id}`, { method: "POST", body: f })).json();
+          if (j.error) out.error = j.error.error_user_msg || j.error.message; else out.updated = true;
+        }
+        await db.from("os_settings").upsert({ key: "glow_adset_setup", value: out, updated_at: now() });
+        return json(out);
+      }
+      // Delete ads that sit inside one "Glow OS" ad set (copies Karin asked to remove).
+      if (body.mode === "ads_delete") {
+        const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
+        const adset = String(body.adset || ""); const a = await graph(`${adset}?fields=name`, tok);
+        if (!String(a.name || "").startsWith("Glow OS")) return json({ error: "only inside a Glow OS ad set" }, 400);
+        const out: any = { at: now(), done: [] };
+        for (const id of (body.ids || []).slice(0, 10)) {
+          const r: any = { id };
+          try { const o = await graph(`${id}?fields=name,adset_id`, tok); if (String(o.adset_id) !== adset) throw new Error("not in this ad set");
+            const j = await (await fetch(`${G}/${id}`, { method: "POST", body: new URLSearchParams({ status: "DELETED", access_token: tok }) })).json();
+            if (j.error) throw new Error(j.error.error_user_msg || j.error.message); r.ok = true; r.name = o.name; } catch (e) { r.error = String((e as Error).message).slice(0, 200); }
+          out.done.push(r);
+        }
+        await db.from("os_settings").upsert({ key: "glow_ads_delete", value: out, updated_at: now() });
+        return json(out);
+      }
       if (body.mode === "ads_set_geo") {
         const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
         const id = String(body.adset || ""); const km = Math.round(Number(body.radius_km));
