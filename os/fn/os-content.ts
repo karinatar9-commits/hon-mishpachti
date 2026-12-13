@@ -734,7 +734,6 @@ Deno.serve(async (req) => {
         if (body.genders) t.genders = body.genders;
         if (Array.isArray(body.locales)) t.locales = body.locales;
         for (const k of ["flexible_spec", "interests", "behaviors", "exclusions"]) delete t[k];
-        if (t.targeting_automation) t.targeting_automation = { advantage_audience: 0 };
         if (Array.isArray(t.instagram_positions)) t.instagram_positions = t.instagram_positions.filter((p: string) => p !== "explore");
         const found: any[] = [];
         if (Array.isArray(body.cities) && body.cities.length) {
