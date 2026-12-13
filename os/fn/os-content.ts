@@ -648,7 +648,9 @@ Deno.serve(async (req) => {
       if (body.mode === "ads_campaign_status") {
         const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
         const name = String(body.campaign || ""); const status = body.status === "ACTIVE" ? "ACTIVE" : "PAUSED";
-        if (!name.startsWith("Glow OS")) return json({ error: "only Glow OS campaigns" }, 400);
+        // Pausing never spends money, so any campaign may be paused. Turning on: our "Glow OS" campaigns, or the April
+        // hair-removal campaign that holds Karin's new ad set (approved by her 13.12.2026).
+        if (status === "ACTIVE" && !name.startsWith("Glow OS") && name !== "הסרת שיער באינפרא - 15.4.2026") return json({ error: "only Glow OS campaigns" }, 400);
         const camps = ((await graph(`${GLOW.act}/campaigns?fields=name,effective_status&limit=100`, tok)).data || []).filter((c: any) => c.name === name);
         if (!camps.length) return json({ error: "campaign not found" }, 404);
         const out: any = { at: now(), status, done: [] };
@@ -667,10 +669,11 @@ Deno.serve(async (req) => {
         for (const it of (body.items || []).slice(0, 20)) {
           const r: any = { id: it.id, status: it.status };
           try {
-            let o: any; try { o = await graph(`${it.id}?fields=name,campaign{name},adset{name}`, tok); } catch { o = await graph(`${it.id}?fields=name,campaign{name}`, tok); }
+            let o: any; try { o = await graph(`${it.id}?fields=name,campaign{name},adset{name}`, tok); } catch { try { o = await graph(`${it.id}?fields=name,campaign{name}`, tok); } catch { o = await graph(`${it.id}?fields=name`, tok); } }
             const cname = o.campaign?.name || o.name || "";
-            if (!String(cname).startsWith("Glow OS") && !String(o.name || "").startsWith("Glow OS") && !String(o.adset?.name || "").startsWith("Glow OS")) throw new Error("not a Glow OS object"); // our own ad or ad set inside an older campaign counts too
             const st = it.status === "ACTIVE" ? "ACTIVE" : "PAUSED";
+            // pausing never spends money, so it is allowed on any ad; turning on only our own objects
+            if (st === "ACTIVE" && !String(cname).startsWith("Glow OS") && !String(o.name || "").startsWith("Glow OS") && !String(o.adset?.name || "").startsWith("Glow OS")) throw new Error("not a Glow OS object"); // our own ad or ad set inside an older campaign counts too
             const j = await (await fetch(`${G}/${it.id}`, { method: "POST", body: new URLSearchParams({ status: st, access_token: tok }) })).json();
             if (j.error) throw new Error(j.error.error_user_msg || j.error.message); r.ok = true; r.name = o.name;
           } catch (e) { r.error = String((e as Error).message).slice(0, 300); }
