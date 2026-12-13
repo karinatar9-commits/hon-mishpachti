@@ -714,7 +714,7 @@ Deno.serve(async (req) => {
       if (body.mode === "ads_copy_adset") {
         const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
         const name = String(body.name || ""); if (!name.startsWith("Glow OS")) return json({ error: "name must start with Glow OS" }, 400);
-        const f = new URLSearchParams({ deep_copy: "true", status_option: "PAUSED", access_token: tok });
+        const f = new URLSearchParams({ deep_copy: body.deep ? "true" : "false", status_option: "PAUSED", access_token: tok }); // Meta copies at most 3 objects per call, so ads are copied one by one (ads_copy_ad)
         const j = await (await fetch(`${G}/${String(body.from_adset)}/copies`, { method: "POST", body: f })).json();
         const out: any = { at: now(), from: body.from_adset, result: j };
         const nid = j.copied_adset_id || j.ad_object_ids?.find((x: any) => x.ad_object_type === "ad_set")?.copied_id;
@@ -755,6 +755,18 @@ Deno.serve(async (req) => {
           if (j.error) out.error = j.error.error_user_msg || j.error.message; else out.updated = true;
         }
         await db.from("os_settings").upsert({ key: "glow_adset_setup", value: out, updated_at: now() });
+        return json(out);
+      }
+      // Copy one existing ad (paused) into a "Glow OS" ad set.
+      if (body.mode === "ads_copy_ad") {
+        const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
+        const to = String(body.to_adset || ""); const a = await graph(`${to}?fields=name`, tok);
+        if (!String(a.name || "").startsWith("Glow OS")) return json({ error: "only into a Glow OS ad set" }, 400);
+        const f = new URLSearchParams({ adset_id: to, status_option: "PAUSED", access_token: tok });
+        const j = await (await fetch(`${G}/${String(body.ad)}/copies`, { method: "POST", body: f })).json();
+        const out: any = { at: now(), ad: body.ad, to, result: j, ad_id: j.copied_ad_id || null };
+        if (j.error) out.error = j.error.error_user_msg || j.error.message;
+        await db.from("os_settings").upsert({ key: "glow_copy_ad_" + String(body.ad), value: out, updated_at: now() });
         return json(out);
       }
       // Delete ads that sit inside one "Glow OS" ad set (copies Karin asked to remove).
