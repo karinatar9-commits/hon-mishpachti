@@ -984,6 +984,20 @@ Deno.serve(async (req) => {
       await db.from("glow_bookings").update({ deposit: { ...b.deposit, status: st, checked_at: new Date().toISOString() }, updated_at: new Date().toISOString() }).eq("id", id);
       return json({ ok: true });
     }
+    if (mode === "admin_announce") {
+      // a one-off app notification to Rinat and/or the team (e.g. "a new feature was added") — push only, no email
+      const t = (x: any) => ({ title: cleanText(x?.title, 60), body: cleanText(x?.body, 200) });
+      const out: any = {};
+      if (body.rinat?.title) {
+        const m = t(body.rinat); const { data } = await db.from("glow_book_settings").select("admin_push").eq("id", "main").maybeSingle();
+        out.rinat = 0; for (const sub of (Array.isArray(data?.admin_push) ? data!.admin_push : [])) if (await pushTo(sub, m.title, m.body, "/admin.html", "glow-news") === "ok") out.rinat++;
+      }
+      if (body.staff?.title) {
+        const m = t(body.staff); const { data } = await db.from("glow_staff").select("id,push").eq("active", true);
+        for (const r of data || []) { out[r.id] = 0; for (const sub of (Array.isArray(r.push) ? r.push : [])) if (await pushTo(sub, m.title, m.body, "/staff.html", "glow-news") === "ok") out[r.id]++; }
+      }
+      return json({ ok: true, sent: out });
+    }
     if (mode === "admin_add") {
       const r: any = await addManual(S, body, "rinat");
       return json(r, r.status || 200);
