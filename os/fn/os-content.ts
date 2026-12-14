@@ -703,6 +703,27 @@ Deno.serve(async (req) => {
       // Limit one ad set to a radius around the clinic, keeping ages, placements and everything else (Karin, 10.12.2026:
       // hair-removal ads were reaching Jerusalem and the south, where clients will not come from).
       // ---- Glow House: copy Avinoam's April hair-removal ad set into a new one (Karin, 13.12.2026) ----
+      // Preview of ad videos for Karin: copies the video and its cover into storage and returns links (read only on Meta).
+      if (body.mode === "ads_video_preview") {
+        const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
+        const out: any = { at: now(), items: [] };
+        for (const id of (body.ids || []).slice(0, 4)) {
+          const r: any = { id };
+          try {
+            const v = await graph(`${id}?fields=source,length,title`, tok);
+            const th = await graph(`${id}/thumbnails?fields=uri,is_preferred`, tok);
+            const cover = (th.data || []).find((x: any) => x.is_preferred)?.uri || th.data?.[0]?.uri;
+            r.length = v.length;
+            if (v.source) { const b = new Uint8Array(await (await fetch(v.source)).arrayBuffer()); const p = `ads-preview/${id}.mp4`;
+              const up = await db.storage.from(BUCKET).upload(p, b, { contentType: "video/mp4", upsert: true }); if (!up.error) r.video = db.storage.from(BUCKET).getPublicUrl(p).data.publicUrl; else r.video_error = up.error.message; }
+            if (cover) { const b = new Uint8Array(await (await fetch(cover)).arrayBuffer()); const p = `ads-preview/${id}.jpg`;
+              const up = await db.storage.from(BUCKET).upload(p, b, { contentType: "image/jpeg", upsert: true }); if (!up.error) r.cover = db.storage.from(BUCKET).getPublicUrl(p).data.publicUrl; }
+          } catch (e) { r.error = String((e as Error).message).slice(0, 200); }
+          out.items.push(r);
+        }
+        await db.from("os_settings").upsert({ key: "glow_video_preview", value: out, updated_at: now() });
+        return json(out);
+      }
       // Read one ad set with its ads (read only).
       if (body.mode === "ads_adset_read") {
         const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
