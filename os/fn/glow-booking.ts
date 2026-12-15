@@ -420,7 +420,7 @@ async function addManual(S: any, body: any, by: string, onlyStaff = "") {
   const when = whenText(s);
   if (by !== "rinat") await notifyRinat(S, `תור נוסף ידנית: ${name} · ${when}`, `${P.name} הוסיפה תור: ${name} (${svc.name}), ${when}.`, `➕ ${P.name} הוסיפה תור: ${name}`, `${svc.name} · ${when}`);
   else if (staffId !== "rinat") await notifyStaff(staffId, `🗓 תור חדש: ${name}`, `${svc.name} · ${when} (נקבע ע״י רינת)`);
-  return { ok: true, id: row.id, calendar, when, name, phone, service: svc.name, staff: P.name, link: `${PAGE}?c=${cancel_token}` };
+  return { ok: true, id: row.id, calendar, when, name, phone, service: svc.name, staff: P.name, staff_id: staffId, link: `${PAGE}?c=${cancel_token}`, business: S.business, address: S.address || "" };
 }
 
 // Move an appointment to another date/time (Rinat for any appointment, an employee for her own). The person moving it
@@ -848,13 +848,13 @@ Deno.serve(async (req) => {
         const g: any = await vget(slot); let calendar: any = { ok: false, connected: !!(g?.refresh_token && !g?.broken) };
         if (calendar.connected) { try { await calendarBusy("", Date.now(), Date.now() + 86400_000, me.id); calendar = { ok: true, connected: true, email: g.email || "", all: String(g.scope || "").includes("calendarlist") }; } catch (e) { calendar = { ok: false, connected: true, email: g.email || "", reason: String((e as Error).message || e).slice(0, 120) }; } }
         const people = await loadPeople(S);
-        const { data: rows } = await db.from("glow_bookings").select("id,service_name,duration_min,starts_at,ends_at,name,phone,status,staff,attend_confirmed_at").eq("status", "confirmed").gte("starts_at", new Date(Date.now() - 14 * 86400_000).toISOString()).order("starts_at").limit(500);
+        const { data: rows } = await db.from("glow_bookings").select("id,service_name,duration_min,starts_at,ends_at,name,phone,status,staff,attend_confirmed_at,cancel_token").eq("status", "confirmed").gte("starts_at", new Date(Date.now() - 14 * 86400_000).toISOString()).order("starts_at").limit(500);
         let vapid = ""; try { vapid = await pushInit(); } catch (_) { /* no push */ }
         // she sees everyone's appointments in the shared calendar; client phone numbers only on her own
         const gb = await calBusyList(S, me.id);
         return json({ me: { id: me.id, name: me.name, value: sanitizeAvail(me.value || {}, {}) }, calendar, vapid, gbusy: { [me.id]: gb.busy }, push_count: Array.isArray(me.push) ? me.push.length : 0, business: S.business,
           staff: people.map((p) => ({ id: p.id, name: p.name, hours: p.hours, dates: p.dates || {}, dates_only: !!p.dates_only, open_until: p.open_until || "", weekly: p.weekly || [], blocks: (p.blocks || []).map((b: any) => ({ ...b, note: p.id === me.id ? b.note : "" })) })), services: (S.services || []).filter((x: Svc) => (x.staff || ["rinat"]).includes(me.id) || (x.staff_extra || []).some((y) => y.id === me.id)).map((x: Svc) => ({ id: x.id, name: x.name, min: x.min })),
-          bookings: (rows || []).map((b: any) => ({ ...b, phone: b.staff === me.id ? b.phone : "" })) });
+          address: S.address || "", bookings: (rows || []).map((b: any) => { const { cancel_token, ...x } = b; return { ...x, phone: b.staff === me.id ? b.phone : "", link: b.staff === me.id && cancel_token ? `${PAGE}?c=${cancel_token}` : "" }; }) });
       }
       if (mode === "staff_add") {
         const r: any = await addManual(S, body, me.id, me.id);
