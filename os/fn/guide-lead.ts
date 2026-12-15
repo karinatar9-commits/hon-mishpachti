@@ -70,6 +70,33 @@ Deno.serve(async (req) => {
       if (mapLink && email) { const first = name.split(" ")[0]; await db.from("os_actions").insert({ agent: "biz", type: "email", title: `מפת הורדה לליד · ${first}`, payload: { to: email, from_name: "קרין | Goldchain AI", subject: "מפת ההורדה שלך מוכנה", body: `היי ${first}!\n\nמפת ההורדה שלך, לפי המיפוי שעשית באתר, מחכה כאן:\n${mapLink}\n\nרוצה לעבור עליה יחד? אפשר פשוט לענות למייל הזה.\n\nקרין · Goldchain AI`, html: mapMailHtml(first, mapLink) }, status: "approved", decided_at: at }); }
       return json({ ok: true });
     }
+    if (b.mode === "intake") { // goldchain-ai.com/start: a new client's setup form (booking system) → saved in Karin OS + logo in storage + email to Karin
+      if (b.website) return json({ error: "invalid" }, 400); // honeypot
+      const raw = b.data && typeof b.data === "object" ? b.data : null;
+      const txt = clean(b.text, 8000);
+      if (!raw || !txt) return json({ error: "invalid" }, 400);
+      const dataStr = JSON.stringify(raw); if (dataStr.length > 30000) return json({ error: "too_big" }, 413);
+      const since = new Date(Date.now() - 3600e3).toISOString();
+      const { count } = await db.from("os_items").select("id", { count: "exact", head: true }).eq("kind", "client_intake").gte("updated_at", since);
+      if ((count || 0) > 20) return json({ error: "busy" }, 429);
+      const at = new Date().toISOString(), id = crypto.randomUUID();
+      let logo_path = "", logo_url = "";
+      const m = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(String(b.logo || ""));
+      if (m) {
+        const bytes = Uint8Array.from(atob(m[2]), (c) => c.charCodeAt(0));
+        if (bytes.length > 4 * 1024 * 1024) return json({ error: "logo_big" }, 413);
+        logo_path = `${id}/logo.${m[1] === "jpeg" ? "jpg" : m[1]}`;
+        const up = await db.storage.from("client-intake").upload(logo_path, bytes, { contentType: "image/" + m[1], upsert: false });
+        if (up.error) return json({ error: "logo" }, 500);
+        const sg = await db.storage.from("client-intake").createSignedUrl(logo_path, 3600 * 24 * 365);
+        logo_url = sg.data?.signedUrl || "";
+      }
+      const biz = clean(raw?.f?.biz, 120), owner = clean(raw?.f?.owner, 80), phone = clean(raw?.f?.phone, 30);
+      const { error } = await db.from("os_items").insert({ id, kind: "client_intake", data: { biz, owner, phone, product: "booking", form: raw, text: txt, logo_path, by: "goldchain-ai.com/start", received_at: at, status: "new" } });
+      if (error) return json({ error: "save" }, 500);
+      await db.from("os_actions").insert({ agent: "biz", type: "email", title: `טופס הקמה · ${biz || owner || "לקוחה חדשה"}`, payload: { to: await ownerEmail(), subject: `📋 טופס הקמת מערכת תורים · ${biz || owner || "לקוחה חדשה"}`, body: `${txt}${logo_url ? "\n\nהלוגו (הקישור תקף לשנה):\n" + logo_url : "\n\nלא הועלה לוגו."}\n\nהטופס נשמר במערכת (client_intake · ${id}).` }, status: "approved", decided_at: at });
+      return json({ ok: true, id });
+    }
     if (b.mode === "audit_done") { // goldchain-ai.com/audit: anonymous count of finished task audits (no personal data)
       const day = new Date().toISOString().slice(0, 10), src = clean(b.src, 30) || "direct", h = Math.max(0, Math.min(80, Number(b.hours) || 0));
       const { data } = await db.from("os_settings").select("value").eq("key", "audit_stats").maybeSingle();
