@@ -648,7 +648,8 @@ Deno.serve(async (req) => {
       await logHit("book", ipHash, phone);
       const date = m[1], time = `${m[2]}:${m[3]}`;
       const today = local(Date.now()).date;
-      if (date < today || date >= addDays(today, S.horizon_days)) return json({ error: "taken" }, 409);
+      // each person's own open_until (or the rolling horizon) is enforced by availability() below
+      if (date < today || date > addDays(today, 180)) return json({ error: "taken" }, 409);
       const { count } = await db.from("glow_bookings").select("id", { count: "exact", head: true }).eq("phone", phone).eq("status", "confirmed").gte("starts_at", new Date().toISOString());
       if ((count || 0) >= S.max_per_phone) return json({ error: "too_many" }, 409);
       // check again against the live calendars at the moment of booking, and pick who does it
