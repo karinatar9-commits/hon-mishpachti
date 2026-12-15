@@ -77,7 +77,7 @@ const DAYS = ["ראשון", "שני", "שלישי", "רביעי", "חמישי", 
 function whenText(ms: number) { const l = local(ms); const [, m, d] = l.date.split("-").map(Number); return `יום ${DAYS[weekday(l.date)]} ${d}.${m} בשעה ${minStr(l.min)}`; }
 
 // ---------- settings ----------
-type Svc = { id: string; cat: string; name: string; min: number; price: number | null; on: boolean; deposit?: number | null; staff?: string[]; staff_extra?: { id: string; from: string; to: string }[] };
+type Svc = { id: string; cat: string; name: string; min: number; price: number | null; on: boolean; deposit?: number | null; prep?: string; prep_img?: string; staff?: string[]; staff_extra?: { id: string; from: string; to: string }[] };
 async function loadSettings() {
   const { data } = await db.from("glow_book_settings").select("value,admin_hash,bot_hash").eq("id", "main").maybeSingle();
   return { S: (data?.value || {}) as any, adminHash: data?.admin_hash as string | null, botHash: data?.bot_hash as string | null };
@@ -130,7 +130,10 @@ function sanitizeSettings(v: any, prev: any, staffIds: string[] = ["rinat"]) {
     // extra people for this treatment on a date range only (e.g. Rinat also does full-body laser for two weeks)
     const today = new Date().toISOString().slice(0, 10);
     const staff_extra = (Array.isArray(s?.staff_extra) ? s.staff_extra : []).filter((x: any) => STAFF_IDS.test(String(x?.id)) && staffIds.includes(String(x.id)) && isDate(x?.from) && isDate(x?.to) && x.to >= x.from && x.to >= addDays(today, -1)).slice(0, 10).map((x: any) => ({ id: String(x.id), from: x.from, to: x.to }));
-    return { id, cat: cleanText(s.cat, 40), name, min: clampInt(s.min, 5, 600, 30), price, deposit, on: s.on !== false, staff: st.length ? st : ["rinat"], ...(staff_extra.length ? { staff_extra } : {}) };
+    // instructions the client gets for this treatment (shown after booking, on her appointment page, in the reminder)
+    const prep = String(s?.prep ?? "").replace(/\r/g, "").replace(/[<>\u0000-\u0008\u000b-\u001f]/g, "").slice(0, 2000).trim();
+    const prep_img = /^[a-z0-9][a-z0-9_\-\/]{0,80}\.(jpg|jpeg|png|webp)$/i.test(String(s?.prep_img || "")) ? String(s.prep_img) : "";
+    return { id, cat: cleanText(s.cat, 40), name, min: clampInt(s.min, 5, 600, 30), price, deposit, on: s.on !== false, staff: st.length ? st : ["rinat"], ...(staff_extra.length ? { staff_extra } : {}), ...(prep ? { prep } : {}), ...(prep_img ? { prep_img } : {}) };
   }).filter(Boolean);
   return {
     live: !!v?.live,
@@ -575,7 +578,7 @@ async function notifyStaff(id: string, title: string, short: string) {
 }
 
 const depositFor = (S: any, s: Svc) => !S.deposit_on || (!S.bit_phone && !S.bit_url && !S.paybox_url) ? 0 : (s.deposit != null ? s.deposit : (S.deposit_amount || 0));
-const publicServices = (S: any) => (S.services || []).filter((s: Svc) => s.on).map((s: Svc) => ({ id: s.id, cat: s.cat, name: s.name, min: s.min, price: S.show_prices ? s.price : null, deposit: depositFor(S, s) }));
+const publicServices = (S: any) => (S.services || []).filter((s: Svc) => s.on).map((s: Svc) => ({ id: s.id, cat: s.cat, name: s.name, min: s.min, price: S.show_prices ? s.price : null, deposit: depositFor(S, s), prep: s.prep || "", prep_img: s.prep_img || "" }));
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
@@ -703,12 +706,13 @@ Deno.serve(async (req) => {
       if (await tooMany("token", ipHash, 40)) return json({ error: "rate" }, 429);
       await logHit("token", ipHash);
       const token = String(body.token || ""); if (!/^[a-f0-9]{64}$/.test(token)) return json({ error: "not_found" }, 404);
-      const { data: b } = await db.from("glow_bookings").select("id,service_name,duration_min,starts_at,ends_at,name,phone,status,gcal_event_id,gcal_mirror_id,deposit,attend_confirmed_at,staff").eq("cancel_token", token).maybeSingle();
+      const { data: b } = await db.from("glow_bookings").select("id,service_id,service_name,duration_min,starts_at,ends_at,name,phone,status,gcal_event_id,gcal_mirror_id,deposit,attend_confirmed_at,staff").eq("cancel_token", token).maybeSingle();
       if (!b) return json({ error: "not_found" }, 404);
       const s = Date.parse(b.starts_at);
       const can = b.status === "confirmed" && s - Date.now() >= S.cancel_hours * 3600_000;
       const view = { service: b.service_name, min: b.duration_min, start: b.starts_at, end: b.ends_at, when: whenText(s), name: b.name, status: b.status, past: s < Date.now(), can_cancel: can, cancel_hours: S.cancel_hours,
-        attend_confirmed: !!b.attend_confirmed_at, can_confirm: b.status === "confirmed" && s > Date.now() && !b.attend_confirmed_at, deposit: b.deposit ? { amount: b.deposit.amount } : null };
+        attend_confirmed: !!b.attend_confirmed_at, can_confirm: b.status === "confirmed" && s > Date.now() && !b.attend_confirmed_at, deposit: b.deposit ? { amount: b.deposit.amount } : null,
+        ...(() => { const sv = (S.services || []).find((x: Svc) => x.id === b.service_id); return sv?.prep ? { prep: sv.prep, prep_img: sv.prep_img || "" } : {}; })() };
       if (mode === "confirm") {
         if (!view.can_confirm) return json({ ok: true, booking: view });
         await db.from("glow_bookings").update({ attend_confirmed_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq("id", b.id).eq("status", "confirmed");
