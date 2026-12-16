@@ -724,6 +724,16 @@ Deno.serve(async (req) => {
         await db.from("os_settings").upsert({ key: "glow_video_preview", value: out, updated_at: now() });
         return json(out);
       }
+      // Read only: which WhatsApp number and Instagram account the clinic's Facebook page sends ad conversations to (16.12.2026).
+      if (body.mode === "ads_page_info") {
+        const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
+        const out: any = { at: now() };
+        for (const f of ["name", "whatsapp_number", "phone", "connected_instagram_account", "instagram_business_account"]) {
+          try { out[f] = (await graph(`${GLOW.page}?fields=${f}`, tok))[f] ?? null; } catch (e) { out[f + "_error"] = String((e as Error).message).slice(0, 160); }
+        }
+        await db.from("os_settings").upsert({ key: "glow_page_info", value: out, updated_at: now() });
+        return json(out);
+      }
       // Read one ad set with its ads (read only).
       if (body.mode === "ads_adset_read") {
         const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
