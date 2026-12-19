@@ -155,6 +155,8 @@ function sanitizeSettings(v: any, prev: any, staffIds: string[] = ["rinat"]) {
     // only a real PayBox link is accepted, so the button can never send a client somewhere else
     paybox_url: /^https:\/\/(?:[a-z0-9-]+\.)*(?:payboxapp\.com|paybox\.co\.il|payboxapp\.page\.link)\/[^\s"'<>]{1,300}$/i.test(String(v?.paybox_url || "").trim()) ? String(v.paybox_url).trim() : "",
     step_min: [10, 15, 20, 30, 60].includes(+v?.step_min) ? +v.step_min : 15,
+    // the gap kept after an appointment when clients book online. It is applied only in availability(): the stored "busy"
+    // range is the appointment itself, so Rinat/Linoy can still put an appointment right after another by hand.
     buffer_min: clampInt(v?.buffer_min, 0, 60, 0),
     lead_min: clampInt(v?.lead_min, 0, 7 * 1440, 180),
     horizon_days: clampInt(v?.horizon_days, 1, 90, 30),
@@ -370,7 +372,7 @@ async function syncCalendars(S: any) {
       } else if (ev.s !== s || ev.e !== e) {
         moved++;
         await mirrorMove(S, r, ev.s, ev.e);
-        await db.from("glow_bookings").update({ starts_at: new Date(ev.s).toISOString(), ends_at: new Date(ev.e).toISOString(), busy: `[${new Date(ev.s).toISOString()},${new Date(ev.e + S.buffer_min * 60000).toISOString()})`, updated_at: new Date().toISOString() }).eq("id", r.id).then(() => {}, () => {});
+        await db.from("glow_bookings").update({ starts_at: new Date(ev.s).toISOString(), ends_at: new Date(ev.e).toISOString(), busy: `[${new Date(ev.s).toISOString()},${new Date(ev.e).toISOString()})`, updated_at: new Date().toISOString() }).eq("id", r.id).then(() => {}, () => {});
       }
     }
     out[P.id] = { checked: rows.length, cancelled, moved };
@@ -403,7 +405,7 @@ async function addManual(S: any, body: any, by: string, onlyStaff = "") {
   }
   const cancel_token = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
   const { data: row, error } = await db.from("glow_bookings").insert({ service_id: svc.id, service_name: svc.name, duration_min: min, price: svc.price, starts_at: new Date(s).toISOString(), ends_at: new Date(e).toISOString(),
-    busy: `[${new Date(s).toISOString()},${new Date(e + S.buffer_min * 60000).toISOString()})`, name, phone, cancel_token, staff: staffId, created_by: by }).select("id").single();
+    busy: `[${new Date(s).toISOString()},${new Date(e).toISOString()})`, name, phone, cancel_token, staff: staffId, created_by: by }).select("id").single();
   if (error) return { error: String(error.code) === "23P01" ? "taken" : "save", status: 409 };
   let calendar = false;
   if (await calSource(staffId)) {
@@ -442,7 +444,7 @@ async function moveBooking(S: any, id: string, start: string, force: boolean, by
       if (clash) return { error: "busy", status: 409, clash: { from: minStr(local(clash.s).min), to: minStr(local(clash.e).min), title: clash.t || "" } };
     } catch (_) { /* calendar unreachable: the database rule still prevents double booking */ }
   }
-  const { error } = await db.from("glow_bookings").update({ starts_at: new Date(s).toISOString(), ends_at: new Date(e).toISOString(), busy: `[${new Date(s).toISOString()},${new Date(e + S.buffer_min * 60000).toISOString()})`, reminders: {}, attend_confirmed_at: null, updated_at: new Date().toISOString() }).eq("id", id).eq("status", "confirmed");
+  const { error } = await db.from("glow_bookings").update({ starts_at: new Date(s).toISOString(), ends_at: new Date(e).toISOString(), busy: `[${new Date(s).toISOString()},${new Date(e).toISOString()})`, reminders: {}, attend_confirmed_at: null, updated_at: new Date().toISOString() }).eq("id", id).eq("status", "confirmed");
   if (error) return { error: String(error.code) === "23P01" ? "taken" : "server", status: 409 };
   let calendar = false;
   await mirrorMove(S, b, s, e);
@@ -471,7 +473,7 @@ async function availabilityOne(S: any, P: Person, svc: Svc, first: string, nDays
       const ev = cal.ids.get(r.gcal_event_id);
       // Rinat deleted or moved the event in her calendar → the calendar wins, and the booking record follows it
       if (!ev) { await db.from("glow_bookings").update({ status: "cancelled", cancelled_by: "calendar", updated_at: new Date().toISOString() }).eq("id", r.id).eq("status", "confirmed"); continue; }
-      if (ev.s !== s || ev.e !== e) await db.from("glow_bookings").update({ starts_at: new Date(ev.s).toISOString(), ends_at: new Date(ev.e).toISOString(), busy: `[${new Date(ev.s).toISOString()},${new Date(ev.e + S.buffer_min * 60000).toISOString()})`, updated_at: new Date().toISOString() }).eq("id", r.id).then(() => {}, () => {});
+      if (ev.s !== s || ev.e !== e) await db.from("glow_bookings").update({ starts_at: new Date(ev.s).toISOString(), ends_at: new Date(ev.e).toISOString(), busy: `[${new Date(ev.s).toISOString()},${new Date(ev.e).toISOString()})`, updated_at: new Date().toISOString() }).eq("id", r.id).then(() => {}, () => {});
       continue; // already counted from the calendar
     }
     busy.push({ s, e });
@@ -663,7 +665,7 @@ Deno.serve(async (req) => {
       const s = toUtc(date, hm(time)), e = s + svc.min * 60000;
       const cancel_token = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
       const { data: row, error } = await db.from("glow_bookings").insert({ service_id: svc.id, service_name: svc.name, duration_min: svc.min, price: svc.price, starts_at: new Date(s).toISOString(), ends_at: new Date(e).toISOString(),
-        busy: `[${new Date(s).toISOString()},${new Date(e + S.buffer_min * 60000).toISOString()})`, name, phone, cancel_token, deposit, staff: staffId, terms_at: termsVer ? new Date().toISOString() : null, terms_ver: termsVer }).select("id").single();
+        busy: `[${new Date(s).toISOString()},${new Date(e).toISOString()})`, name, phone, cancel_token, deposit, staff: staffId, terms_at: termsVer ? new Date().toISOString() : null, terms_ver: termsVer }).select("id").single();
       if (error) return json({ error: /overlap|exclusion|23P01/i.test(error.message + error.code) ? "taken" : "save" }, error.code === "23P01" ? 409 : 500);
       const notify: any = {}; let gcal_event_id: string | null = null;
       try {
