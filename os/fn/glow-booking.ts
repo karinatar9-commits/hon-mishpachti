@@ -396,6 +396,7 @@ async function addManual(S: any, body: any, by: string, onlyStaff = "") {
   const min = clampInt(body.min, 5, 600, svc.min);
   const s = toUtc(m[1], hm(m[2])), e = s + min * 60000;
   if (s < Date.now() - 60 * 60000) return { error: "past", status: 400 };
+  const lc = await laserClash(S, svc, s, e); if (lc) return lc; // never overridable: there is one machine
   if (!body.force && await calSource(staffId)) {
     try {
       const c = await calendarBusy(S.calendar_id, s - 86400_000, e + 86400_000, staffId);
@@ -432,11 +433,12 @@ async function addManual(S: any, body: any, by: string, onlyStaff = "") {
 async function moveBooking(S: any, id: string, start: string, force: boolean, by: string, onlyStaff = "") {
   if (!/^[0-9a-f-]{36}$/.test(id)) return { error: "not_found", status: 404 };
   const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})$/.exec(String(start || "")); if (!m || !isDate(m[1])) return { error: "bad_time", status: 400 };
-  const { data: b } = await db.from("glow_bookings").select("id,name,phone,service_name,duration_min,starts_at,ends_at,staff,gcal_event_id,gcal_mirror_id,status,cancel_token").eq("id", id).maybeSingle();
+  const { data: b } = await db.from("glow_bookings").select("id,name,phone,service_id,service_name,duration_min,starts_at,ends_at,staff,gcal_event_id,gcal_mirror_id,status,cancel_token").eq("id", id).maybeSingle();
   if (!b || b.status !== "confirmed") return { error: "not_found", status: 404 };
   if (onlyStaff && b.staff !== onlyStaff) return { error: "forbidden", status: 403 };
   const s = toUtc(m[1], hm(m[2])), e = s + b.duration_min * 60000;
   if (s < Date.now() - 5 * 60000) return { error: "past", status: 400 };
+  const lc = await laserClash(S, { id: b.service_id, name: b.service_name }, s, e, b.id, b.gcal_event_id || ""); if (lc) return lc;
   if (!force && await calSource(b.staff)) {
     try {
       const c = await calendarBusy(S.calendar_id, s - 86400_000, e + 86400_000, b.staff);
@@ -456,9 +458,42 @@ async function moveBooking(S: any, id: string, start: string, force: boolean, by
   return { ok: true, calendar, when: now, was, name: b.name, phone: b.phone, service: b.service_name, link: `${PAGE}?c=${b.cancel_token}` };
 }
 
+
+// ---------- the laser machine ----------
+// There is one laser machine: two laser treatments can't run at the same time, even with different people
+// (laser for Linoy + spray tan for Rinat at the same hour is fine). A laser appointment is either a booking
+// in the system, or an event in anyone's Google calendar whose title says "לייזר".
+const isLaser = (svc: { id?: string; cat?: string; name?: string } | null | undefined) => !!svc && (/^laser/.test(String(svc.id || "")) || /לייזר/.test(`${svc.cat || ""} ${svc.name || ""}`));
+const STAFF_NAME: Record<string, string> = { rinat: "רינת" };
+async function laserBusy(S: any, t0: number, t1: number, skipId = ""): Promise<(Busy & { who: string; staff: string })[]> {
+  const people = await loadPeople(S);
+  const nameOf = (id: string) => people.find((p) => p.id === id)?.name || STAFF_NAME[id] || id;
+  const { data: rows } = await db.from("glow_bookings").select("id,service_id,service_name,staff,starts_at,ends_at,gcal_event_id").eq("status", "confirmed").gte("ends_at", new Date(t0).toISOString()).lte("starts_at", new Date(t1).toISOString());
+  const out: (Busy & { who: string; staff: string })[] = [];
+  const known = new Set<string>();
+  for (const r of rows || []) {
+    if (r.gcal_event_id) known.add(r.gcal_event_id);
+    if (r.id === skipId || !isLaser({ id: r.service_id, name: r.service_name })) continue;
+    out.push({ s: Date.parse(r.starts_at), e: Date.parse(r.ends_at), who: nameOf(r.staff), staff: r.staff, t: r.service_name });
+  }
+  for (const P of people) {
+    if (!(await calSource(P.id))) continue;
+    try {
+      const c = await calendarBusy(S.calendar_id, t0, t1, P.id);
+      for (const b of c.busy) if (!known.has(b.id || "") && /לייזר/.test(b.t || "")) out.push({ ...b, who: P.name, staff: P.id });
+    } catch (_) { /* that calendar is unreachable: the bookings above still count */ }
+  }
+  return out;
+}
+async function laserClash(S: any, svc: any, s: number, e: number, skipId = "", skipEvent = "") {
+  if (!isLaser(svc)) return null;
+  const c = (await laserBusy(S, s - 6 * 3600_000, e + 6 * 3600_000, skipId)).find((x) => x.id !== skipEvent && x.s < e && x.e > s);
+  return c ? { error: "machine", status: 409, clash: { who: c.who, from: minStr(local(c.s).min), to: minStr(local(c.e).min), title: c.t || "" } } : null;
+}
+
 // ---------- availability ----------
 // free start times for one person: her hours − her blocks − her calendar − her bookings
-async function availabilityOne(S: any, P: Person, svc: Svc, first: string, nDays: number) {
+async function availabilityOne(S: any, P: Person, svc: Svc, first: string, nDays: number, extraBusy: Busy[] = []) {
   const now = Date.now();
   const today = local(now).date;
   const t0 = toUtc(first, 0), t1 = toUtc(addDays(first, nDays), 0);
@@ -466,7 +501,7 @@ async function availabilityOne(S: any, P: Person, svc: Svc, first: string, nDays
   const hasCal = !!(await calSource(P.id));
   if (hasCal) { try { cal = await calendarBusy(S.calendar_id, t0 - 86400_000, t1 + 86400_000, P.id); } catch (e) { calError = String((e as Error).message || e); } }
   const { data: rows } = await db.from("glow_bookings").select("id,starts_at,ends_at,gcal_event_id").eq("status", "confirmed").eq("staff", P.id).gte("ends_at", new Date(t0 - 86400_000).toISOString()).lte("starts_at", new Date(t1 + 86400_000).toISOString());
-  const busy: Busy[] = cal ? [...cal.busy] : [];
+  const busy: Busy[] = cal ? [...cal.busy, ...extraBusy] : [...extraBusy];
   for (const r of rows || []) {
     const s = Date.parse(r.starts_at), e = Date.parse(r.ends_at);
     if (cal && r.gcal_event_id) {
@@ -517,7 +552,9 @@ async function availability(S: any, svc: Svc, opts: { from?: string; days?: numb
   const who = ids.map((id) => people.find((p) => p.id === id)).filter(Boolean) as Person[];
   // a person who is only an extra for this treatment counts only inside her date ranges
   const inRange = (id: string, date: string) => base.includes(id) || extra.some((x) => x.id === id && date >= x.from && date <= x.to);
-  const res = await Promise.all(who.map((P) => availabilityOne(S, P, svc, first, nDays)));
+  let machine: Busy[] = [];
+  if (isLaser(svc)) { const t0 = toUtc(first, 0); machine = await laserBusy(S, t0 - 86400_000, toUtc(addDays(first, nDays), 0) + 86400_000); }
+  const res = await Promise.all(who.map((P) => availabilityOne(S, P, svc, first, nDays, machine)));
   const ok = who.filter((_, i) => res[i].calOk);
   const days: { date: string; times: string[]; by: Record<string, string[]> }[] = [];
   for (let i = 0; i < nDays; i++) {
