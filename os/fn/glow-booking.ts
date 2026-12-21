@@ -347,7 +347,7 @@ async function mirrorSync(S: any) {
 }
 
 
-// cron: what an employee puts straight into her own Google calendar (a client she booked herself, a block) is copied
+// cron: work an employee puts straight into her own Google calendar (a client she booked herself) is copied
 // into Rinat's calendar too, in the employee's colour and marked "free", so Rinat sees the whole clinic in one place.
 // Each copy remembers its source event (glow_src / glow_ext); a moved or renamed source updates the copy, a deleted one
 // removes it. Appointments made in the system already have their own copy (mirrorCreate) and are skipped here.
@@ -362,7 +362,9 @@ async function mirrorExternal(S: any) {
     try { src = await calendarBusy(S.calendar_id, t0, t1, P.id); } catch (_) { continue; }
     const { data: rows } = await db.from("glow_bookings").select("gcal_event_id").eq("staff", P.id).not("gcal_event_id", "is", null).gt("ends_at", new Date(t0).toISOString());
     const sys = new Set((rows || []).map((r: any) => r.gcal_event_id));
-    const want = src.busy.filter((b) => b.id && !sys.has(b.id));
+    // only work: a treatment in the title (לייזר, הסרת שיער…) or a client's phone number. Personal plans stay hers.
+    const isWork = (t = "") => /לייזר|הסרת\s*שיער|בית\s*שחי|מפשעות|גוף\s*מלא|חצי\s*גוף|שפם|0\d{1,2}[-\s]?\d{3}[-\s]?\d{4}/.test(t);
+    const want = src.busy.filter((b) => b.id && !sys.has(b.id) && isWork(b.t));
     const q = new URLSearchParams({ privateExtendedProperty: `glow_src=${P.id}`, singleEvents: "true", timeMin: new Date(t0).toISOString(), timeMax: new Date(t1).toISOString(), maxResults: "2500", fields: "items(id,start,end,summary,extendedProperties)" });
     let have: any[] = [];
     try { have = ((await gcal(S.calendar_id, `events?${q}`, {}, "rinat")) as any).items || []; } catch (_) { continue; }
