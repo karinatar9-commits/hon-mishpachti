@@ -346,6 +346,47 @@ async function mirrorSync(S: any) {
   return { made, removed };
 }
 
+
+// cron: what an employee puts straight into her own Google calendar (a client she booked herself, a block) is copied
+// into Rinat's calendar too, in the employee's colour and marked "free", so Rinat sees the whole clinic in one place.
+// Each copy remembers its source event (glow_src / glow_ext); a moved or renamed source updates the copy, a deleted one
+// removes it. Appointments made in the system already have their own copy (mirrorCreate) and are skipped here.
+async function mirrorExternal(S: any) {
+  let made = 0, moved = 0, removed = 0;
+  if (!(await calSource("rinat"))) return { made, moved, removed };
+  const people = (await loadPeople(S)).filter((p) => p.id !== "rinat");
+  const t0 = Date.now() - 3600_000, t1 = Date.now() + 60 * 86400_000;
+  for (const P of people) {
+    if (!(await calSource(P.id))) continue;
+    let src: Awaited<ReturnType<typeof calendarBusy>>;
+    try { src = await calendarBusy(S.calendar_id, t0, t1, P.id); } catch (_) { continue; }
+    const { data: rows } = await db.from("glow_bookings").select("gcal_event_id").eq("staff", P.id).not("gcal_event_id", "is", null).gt("ends_at", new Date(t0).toISOString());
+    const sys = new Set((rows || []).map((r: any) => r.gcal_event_id));
+    const want = src.busy.filter((b) => b.id && !sys.has(b.id));
+    const q = new URLSearchParams({ privateExtendedProperty: `glow_src=${P.id}`, singleEvents: "true", timeMin: new Date(t0).toISOString(), timeMax: new Date(t1).toISOString(), maxResults: "2500", fields: "items(id,start,end,summary,extendedProperties)" });
+    let have: any[] = [];
+    try { have = ((await gcal(S.calendar_id, `events?${q}`, {}, "rinat")) as any).items || []; } catch (_) { continue; }
+    const byExt = new Map<string, any>(); for (const c of have) { const k = c.extendedProperties?.private?.glow_ext; if (k) byExt.set(k, c); }
+    for (const b of want) {
+      const summary = `${P.name}: ${b.t || "תפוס"}`, c = byExt.get(b.id!); byExt.delete(b.id!);
+      const start = { dateTime: new Date(b.s).toISOString(), timeZone: TZ }, end = { dateTime: new Date(b.e).toISOString(), timeZone: TZ };
+      try {
+        if (!c) {
+          await gcal(S.calendar_id, "events", { method: "POST", body: JSON.stringify({ summary, start, end, transparency: "transparent", colorId: EVENT_COLOR[P.id] || "10",
+            description: `מהיומן של ${P.name}. העתק בלבד: לא חוסם את הזמן שלך, ומתעדכן לבד כשהיא משנה אצלה.`,
+            extendedProperties: { private: { glow_src: P.id, glow_ext: b.id } }, reminders: { useDefault: false, overrides: [] } }) }, "rinat");
+          made++;
+        } else if (Date.parse(c.start?.dateTime || "") !== b.s || Date.parse(c.end?.dateTime || "") !== b.e || c.summary !== summary) {
+          await gcal(S.calendar_id, `events/${encodeURIComponent(c.id)}`, { method: "PATCH", body: JSON.stringify({ summary, start, end }) }, "rinat");
+          moved++;
+        }
+      } catch (err) { console.error("external mirror failed", (err as Error).message); }
+    }
+    for (const c of byExt.values()) { try { await gcal(S.calendar_id, `events/${encodeURIComponent(c.id)}`, { method: "DELETE" }, "rinat"); removed++; } catch (_) { /* already gone */ } }
+  }
+  return { made, moved, removed };
+}
+
 // Every few minutes (from the cron): an appointment whose event was deleted from that person's Google calendar is
 // cancelled here too, so its time is free again; an event that was moved moves the appointment. Rinat (and the
 // employee, for her own) gets a notification.
@@ -785,6 +826,7 @@ Deno.serve(async (req) => {
       const now = Date.now(), nowL = local(now), today = nowL.date;
       const synced = await syncCalendars(S);
       const mirrors = await mirrorSync(S);
+      try { Object.assign(mirrors, { external: await mirrorExternal(S) }); } catch (err) { console.error("mirrorExternal", (err as Error).message); }
       const lead = S.cancel_hours + 24, cutMs = S.cancel_hours * 3600_000;
       const dayWord = (d: string) => d === today ? "היום" : d === addDays(today, 1) ? "מחר" : d === addDays(today, 2) ? "מחרתיים" : "ביום " + DAYS[weekday(d)];
       const { data: rows } = await db.from("glow_bookings").select("id,service_name,starts_at,name,phone,status,reminders,attend_confirmed_at,cancel_token,created_at,deposit,push")
