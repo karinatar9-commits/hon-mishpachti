@@ -502,6 +502,47 @@ async function moveBooking(S: any, id: string, start: string, force: boolean, by
 }
 
 
+
+// Rinat hands an appointment to someone else (same time, same client): the event leaves the old person's calendar
+// (and Rinat's copy), lands in the new person's calendar (and a copy for Rinat), and both are told.
+async function reassignBooking(S: any, id: string, to: string, force: boolean) {
+  if (!/^[0-9a-f-]{36}$/.test(id) || !STAFF_IDS.test(to)) return { error: "bad", status: 400 };
+  const { data: b } = await db.from("glow_bookings").select("id,name,phone,service_id,service_name,duration_min,starts_at,ends_at,staff,gcal_event_id,gcal_mirror_id,status,cancel_token").eq("id", id).maybeSingle();
+  if (!b || b.status !== "confirmed") return { error: "not_found", status: 404 };
+  const from = b.staff || "rinat"; if (from === to) return { ok: true, same: true };
+  const people = await loadPeople(S), P = people.find((x) => x.id === to), Q = people.find((x) => x.id === from);
+  if (!P) return { error: "staff", status: 400 };
+  const s = Date.parse(b.starts_at), e = Date.parse(b.ends_at);
+  if (!force && await calSource(to)) {
+    try {
+      const c = await calendarBusy(S.calendar_id, s - 86400_000, e + 86400_000, to);
+      const clash = c.busy.find((x) => x.s < e && x.e > s);
+      if (clash) return { error: "busy", status: 409, clash: { from: minStr(local(clash.s).min), to: minStr(local(clash.e).min), title: clash.t || "" } };
+    } catch (_) { /* the database rule still prevents double booking */ }
+  }
+  const { error } = await db.from("glow_bookings").update({ staff: to, gcal_event_id: null, updated_at: new Date().toISOString() }).eq("id", id);
+  if (error) return { error: String(error.code) === "23P01" ? "taken" : "server", status: 409 };
+  if (b.gcal_event_id && await calSource(from)) { try { await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_event_id)}`, { method: "DELETE" }, from); } catch (_) { /* already gone */ } }
+  await mirrorDelete(S, b);
+  let calendar = false;
+  if (await calSource(to)) {
+    try {
+      const ev: any = await gcal(S.calendar_id, "events", { method: "POST", body: JSON.stringify({
+        summary: `${b.name} ${b.phone} - ${b.service_name}`,
+        description: `הועבר מ${Q?.name || from} אל ${P.name}.\nלקוחה: ${b.name}\nטלפון: ${b.phone}\nטיפול: ${b.service_name} (${b.duration_min} דק׳)`,
+        start: { dateTime: new Date(s).toISOString(), timeZone: TZ }, end: { dateTime: new Date(e).toISOString(), timeZone: TZ },
+        extendedProperties: { private: { glow_booking: id } }, reminders: { useDefault: false, overrides: [{ method: "popup", minutes: 1440 }, { method: "popup", minutes: 30 }] }, ...(EVENT_COLOR[to] ? { colorId: EVENT_COLOR[to] } : {}) }) }, to);
+      await db.from("glow_bookings").update({ gcal_event_id: ev.id }).eq("id", id); calendar = true;
+    } catch (err) { console.error("reassign calendar insert failed", (err as Error).message); }
+  }
+  if (to !== "rinat") await mirrorCreate(S, { ...b, staff: to, gcal_mirror_id: null });
+  const when = whenText(s);
+  await db.from("glow_book_log").insert({ kind: `reassign:${id}:${from}>${to}` });
+  if (from !== "rinat") await notifyStaff(from, `↪️ תור הועבר: ${b.name}`, `${b.service_name} · ${when} עבר ל${P.name}`);
+  if (to !== "rinat") await notifyStaff(to, `🗓 תור עבר אלייך: ${b.name}`, `${b.service_name} · ${when}`);
+  return { ok: true, calendar, when, name: b.name, from: Q?.name || from, to: P.name };
+}
+
 // ---------- the laser machine ----------
 // There is one laser machine: two laser treatments can't run at the same time, even with different people
 // (laser for Linoy + spray tan for Rinat at the same hour is fine). A laser appointment is either a booking
@@ -1094,6 +1135,10 @@ Deno.serve(async (req) => {
     }
     if (mode === "admin_add") {
       const r: any = await addManual(S, body, "rinat");
+      return json(r, r.status || 200);
+    }
+    if (mode === "admin_reassign") {
+      const r: any = await reassignBooking(S, String(body.id || ""), String(body.to || ""), body.force === true);
       return json(r, r.status || 200);
     }
     if (mode === "admin_move") {
