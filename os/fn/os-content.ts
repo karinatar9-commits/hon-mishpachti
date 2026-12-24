@@ -767,6 +767,8 @@ Deno.serve(async (req) => {
         if (body.age_min) t.age_min = Number(body.age_min); if (body.age_max) t.age_max = Number(body.age_max);
         if (body.genders) t.genders = body.genders;
         if (Array.isArray(body.locales)) t.locales = body.locales;
+        // age_expand:false makes the age range a hard limit (Meta may otherwise show ads outside it)
+        if (body.age_expand === false && t.targeting_automation?.individual_setting) t.targeting_automation.individual_setting.age = 0;
         for (const k of ["flexible_spec", "interests", "behaviors", "exclusions"]) delete t[k];
         if (Array.isArray(t.instagram_positions)) t.instagram_positions = t.instagram_positions.filter((p: string) => p !== "explore");
         if (body.positions && typeof body.positions === "object") { // placement focus
