@@ -734,6 +734,18 @@ Deno.serve(async (req) => {
         await db.from("os_settings").upsert({ key: "glow_page_info", value: out, updated_at: now() });
         return json(out);
       }
+      // Shareable preview links for ads (read only), to test where the message button leads.
+      if (body.mode === "ads_preview_links") {
+        const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
+        const ids: string[] = (body.ids || []).map(String).slice(0, 20);
+        const out: any = { at: now(), ads: [] };
+        for (const id of ids) {
+          try { const a = await graph(`${id}?fields=name,effective_status,preview_shareable_link`, tok); out.ads.push({ id, name: a.name, status: a.effective_status, link: a.preview_shareable_link ?? null }); }
+          catch (e) { out.ads.push({ id, error: String((e as Error).message).slice(0, 160) }); }
+        }
+        await db.from("os_settings").upsert({ key: "glow_preview_links", value: out, updated_at: now() });
+        return json(out);
+      }
       // Read one ad set with its ads (read only).
       if (body.mode === "ads_adset_read") {
         const tok = META_GLOW; if (!tok) return json({ error: "no_meta_glow" }, 400);
