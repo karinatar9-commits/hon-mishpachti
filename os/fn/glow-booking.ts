@@ -1107,9 +1107,9 @@ Deno.serve(async (req) => {
         }
         return json({ calendars: out });
       }
-      const q = new URLSearchParams({ singleEvents: "true", orderBy: "startTime", timeMin: new Date(toUtc(date, 0)).toISOString(), timeMax: new Date(toUtc(addDays(date, 1), 0)).toISOString(), maxResults: "100", fields: "accessRole,summary,timeZone,items(status,transparency,start,end,eventType)" });
+      const q = new URLSearchParams({ singleEvents: "true", orderBy: "startTime", timeMin: new Date(toUtc(date, 0)).toISOString(), timeMax: new Date(toUtc(addDays(date, 1), 0)).toISOString(), maxResults: "100", fields: "accessRole,summary,timeZone,items(status,transparency,start,end,eventType,colorId,extendedProperties)" });
       const c: any = await gcal(S.calendar_id, `events?${q}`, {}, who);
-      return json({ connected: true, own: src.own, calendars: (await ownCalendars(who)).length, busy_that_day: (await calendarBusy(S.calendar_id, toUtc(date, 0), toUtc(addDays(date, 1), 0), who)).busy.length, calendar: c.summary || "", tz: c.timeZone, role: c.accessRole, events: (c.items || []).map((e: any) => ({ start: e.start, end: e.end, status: e.status, busy: e.transparency !== "transparent", type: e.eventType })) });
+      return json({ connected: true, own: src.own, calendars: (await ownCalendars(who)).length, busy_that_day: (await calendarBusy(S.calendar_id, toUtc(date, 0), toUtc(addDays(date, 1), 0), who)).busy.length, calendar: c.summary || "", tz: c.timeZone, role: c.accessRole, events: (c.items || []).map((e: any) => ({ start: e.start, end: e.end, status: e.status, busy: e.transparency !== "transparent", type: e.eventType, color: e.colorId || "", copy_of: e.extendedProperties?.private?.glow_mirror || "", booking: e.extendedProperties?.private?.glow_booking || "" })) });
     }
     if (mode === "admin_staff_save") {
       const id = String(body.id || ""); if (!STAFF_IDS.test(id) || id === "rinat") return json({ error: "bad" }, 400);
