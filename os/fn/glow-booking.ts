@@ -1166,6 +1166,38 @@ Deno.serve(async (req) => {
       const r: any = await reassignBooking(S, String(body.id || ""), String(body.to || ""), body.force === true);
       return json(r, r.status || 200);
     }
+    // bring back an appointment that was cancelled by mistake (its time, client and link stay the same). Her calendar event
+    // is restored if Google still has it, otherwise made again; the copy in Rinat's calendar follows. Nobody is notified.
+    if (mode === "admin_restore") {
+      const id = String(body.id || ""); if (!/^[0-9a-f-]{36}$/.test(id)) return json({ error: "bad" }, 400);
+      const { data: b } = await db.from("glow_bookings").select("id,name,phone,service_id,service_name,duration_min,starts_at,ends_at,staff,gcal_event_id,status").eq("id", id).maybeSingle();
+      if (!b || b.status !== "cancelled") return json({ error: "not_found" }, 404);
+      const s = Date.parse(b.starts_at), e = Date.parse(b.ends_at);
+      if (e < Date.now()) return json({ error: "past" }, 400);
+      const lc = await laserClash(S, { id: b.service_id, name: b.service_name }, s, e, b.id, b.gcal_event_id || ""); if (lc) return json(lc, 409);
+      const { error } = await db.from("glow_bookings").update({ status: "confirmed", cancelled_by: null, gcal_mirror_id: null, reminders: {}, updated_at: new Date().toISOString() }).eq("id", id).eq("status", "cancelled");
+      if (error) return json({ error: String(error.code) === "23P01" ? "taken" : "server" }, 409);
+      let calendar = "", before: any = null;
+      if (await calSource(b.staff)) {
+        const times = { start: { dateTime: new Date(s).toISOString(), timeZone: TZ }, end: { dateTime: new Date(e).toISOString(), timeZone: TZ } };
+        if (b.gcal_event_id) {
+          try { const old: any = await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_event_id)}?fields=status,updated,start`, {}, b.staff); before = old; } catch (_) { /* gone for good */ }
+          if (before) { try { await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_event_id)}`, { method: "PATCH", body: JSON.stringify({ status: "confirmed", ...times }) }, b.staff); calendar = "restored"; } catch (_) { /* make a new one */ } }
+        }
+        if (!calendar) {
+          try {
+            const ev: any = await gcal(S.calendar_id, "events", { method: "POST", body: JSON.stringify({ summary: `${b.name} ${b.phone} - ${b.service_name}`,
+              description: `לקוחה: ${b.name}\nטלפון: ${b.phone}\nטיפול: ${b.service_name} (${b.duration_min} דק׳)`, ...times,
+              extendedProperties: { private: { glow_booking: id } }, reminders: { useDefault: false, overrides: [{ method: "popup", minutes: 1440 }, { method: "popup", minutes: 30 }] }, ...(EVENT_COLOR[b.staff] ? { colorId: EVENT_COLOR[b.staff] } : {}) }) }, b.staff);
+            await db.from("glow_bookings").update({ gcal_event_id: ev.id }).eq("id", id); calendar = "new";
+          } catch (err) { calendar = "failed: " + (err as Error).message.slice(0, 80); }
+        }
+      }
+      if ((b.staff || "rinat") !== "rinat") { const { data: nb } = await db.from("glow_bookings").select("id,name,phone,service_name,duration_min,starts_at,ends_at,staff,gcal_mirror_id").eq("id", id).maybeSingle(); await mirrorCreate(S, nb); }
+      const { data: fin } = await db.from("glow_bookings").select("gcal_event_id,gcal_mirror_id").eq("id", id).maybeSingle();
+      await db.from("glow_book_log").insert({ kind: "restore:" + id });
+      return json({ ok: true, calendar, before, mirror: !!fin?.gcal_mirror_id, when: whenText(s) });
+    }
     if (mode === "admin_move") {
       const r: any = await moveBooking(S, String(body.id || ""), String(body.start || ""), body.force === true, "rinat");
       return json(r, r.status || 200);
