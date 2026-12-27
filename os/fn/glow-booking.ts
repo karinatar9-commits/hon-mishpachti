@@ -518,7 +518,7 @@ async function moveBooking(S: any, id: string, start: string, force: boolean, by
   if (error) return { error: String(error.code) === "23P01" ? "taken" : "server", status: 409 };
   let calendar = false;
   await mirrorMove(S, b, s, e);
-  if (b.gcal_event_id) { try { await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_event_id)}`, { method: "PATCH", body: JSON.stringify({ start: { dateTime: new Date(s).toISOString(), timeZone: TZ }, end: { dateTime: new Date(e).toISOString(), timeZone: TZ } }) }, b.staff); calendar = true; } catch (err) { console.error("calendar move failed", (err as Error).message); } }
+  if (b.gcal_event_id) { try { await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_event_id)}`, { method: "PATCH", body: JSON.stringify({ start: { dateTime: new Date(s).toISOString(), timeZone: TZ }, end: { dateTime: new Date(e).toISOString(), timeZone: TZ }, status: "confirmed" }) }, b.staff); calendar = true; } catch (err) { console.error("calendar move failed", (err as Error).message); } }
   const was = whenText(Date.parse(b.starts_at)), now = whenText(s);
   await db.from("glow_book_log").insert({ kind: "move:" + id + ":" + by });
   if (by !== "rinat") await notifyRinat(S, `תור הוזז: ${b.name} · ${now}`, `${b.name} (${b.service_name}) הוזז מ${was} ל${now}.`, `🔁 תור הוזז: ${b.name}`, `${b.service_name} · ${now} (במקום ${was})`);
