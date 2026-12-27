@@ -334,7 +334,15 @@ async function mirrorDelete(S: any, b: any) {
 }
 async function mirrorMove(S: any, b: any, s: number, e: number) {
   if (!b?.gcal_mirror_id) return;
-  try { await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_mirror_id)}`, { method: "PATCH", body: JSON.stringify({ start: { dateTime: new Date(s).toISOString(), timeZone: TZ }, end: { dateTime: new Date(e).toISOString(), timeZone: TZ } }) }, "rinat"); } catch (_) { /* recreated by the cron if missing */ }
+  try { await gcal(S.calendar_id, `events/${encodeURIComponent(b.gcal_mirror_id)}`, { method: "PATCH", body: JSON.stringify({ start: { dateTime: new Date(s).toISOString(), timeZone: TZ }, end: { dateTime: new Date(e).toISOString(), timeZone: TZ }, status: "confirmed" }) }, "rinat"); }
+  catch (err) {
+    // the copy is gone (deleted in Rinat's calendar): make a new one at the new time
+    console.error("mirror move failed", (err as Error).message);
+    if (![404, 410].includes((err as any).status)) return; // a passing error: the cron puts it right
+    await db.from("glow_bookings").update({ gcal_mirror_id: null }).eq("id", b.id);
+    const { data: nb } = await db.from("glow_bookings").select("id,name,phone,service_name,duration_min,starts_at,ends_at,staff,gcal_mirror_id").eq("id", b.id).maybeSingle();
+    if (nb) await mirrorCreate(S, { ...nb, starts_at: new Date(s).toISOString(), ends_at: new Date(e).toISOString() });
+  }
 }
 // cron: copies that are missing (older appointments, or Rinat connected later) are created; copies of cancelled ones removed
 async function mirrorSync(S: any) {
@@ -343,7 +351,24 @@ async function mirrorSync(S: any) {
   for (const b of gone || []) { await mirrorDelete(S, b); removed++; }
   const { data: miss } = await db.from("glow_bookings").select("id,name,phone,service_name,duration_min,starts_at,ends_at,staff,gcal_mirror_id").eq("status", "confirmed").neq("staff", "rinat").is("gcal_mirror_id", null).gt("ends_at", now).order("starts_at").limit(20);
   for (const b of miss || []) { await mirrorCreate(S, b); made++; }
-  return { made, removed };
+  // every copy must sit at its appointment's time: a copy that drifted (a move that didn't reach Rinat's calendar)
+  // is moved back into place, and one that was deleted from her calendar is made again
+  let fixed = 0;
+  const { data: live } = await db.from("glow_bookings").select("id,name,phone,service_name,duration_min,starts_at,ends_at,staff,gcal_mirror_id").eq("status", "confirmed").neq("staff", "rinat").not("gcal_mirror_id", "is", null).gt("ends_at", now).order("starts_at").limit(300);
+  if (live?.length) {
+    const t1 = Date.parse(live[live.length - 1].ends_at) + 86400_000;
+    let have: any[] | null = null;
+    try { have = ((await gcal(S.calendar_id, `events?${new URLSearchParams({ singleEvents: "true", showDeleted: "true", timeMin: new Date(Date.now() - 86400_000).toISOString(), timeMax: new Date(t1).toISOString(), maxResults: "2500", fields: "nextPageToken,items(id,status,start,end)" })}`, {}, "rinat")) as any); have = (have as any).nextPageToken ? null : ((have as any).items || []); } catch (_) { have = null; }
+    if (have) {
+      const byId = new Map<string, any>(); for (const c of have) byId.set(c.id, c);
+      for (const b of live) {
+        const c = byId.get(b.gcal_mirror_id), s = Date.parse(b.starts_at), e = Date.parse(b.ends_at);
+        if (!c || c.status === "cancelled") { await mirrorDelete(S, b); await mirrorCreate(S, { ...b, gcal_mirror_id: null }); fixed++; }
+        else if (Date.parse(c.start?.dateTime || "") !== s || Date.parse(c.end?.dateTime || "") !== e) { await mirrorMove(S, b, s, e); fixed++; }
+      }
+    }
+  }
+  return { made, removed, fixed };
 }
 
 
